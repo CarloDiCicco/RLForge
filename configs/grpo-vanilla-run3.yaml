@@ -20,15 +20,18 @@
 #   - no validation during training (~2 h per probe). LoRA snapshots every
 #     2 steps, scored on data/splits/run3_val.json after the run.
 #   - vLLM memory 0.55 (run #2: 0.45 peaked at 91 GB reserved of the 111 GB
-#     cap; +0.10 is ~13 GB more, ~104 GB expected). The smoke run checks it;
-#     fall back to 0.45 if the peak passes ~108 GB.
+#     cap). Smoke run 2026-11-21: peak 98.4 GB, under the ~108 GB limit.
+#   - trailing padding trimmed before every forward pass (TRL pads all answers
+#     to the longest, ~34k; measured 39.6 s vs 21.7 s per 20k answer). Same
+#     math, checked against TRL's untrimmed computation (tests/test_chunked_logps.py,
+#     scripts/verify_trim_padding.py).
 #
 # Length: max_steps = (code-side train tasks) / 4, rounded down. Final split
 # (2026-11-21, data/splits/run3_splits_report.json): 184 + 184 tasks = 46 steps
 # (~2.5 h per step at 32k, ~4.8 days). The builder checks this value.
 #
 # Usage (vLLM environment, repo root, inside tmux):
-#   smoke: .venv/bin/python scripts/train_grpo.py configs/grpo-vanilla-run3.yaml  (with max_steps 2)
+#   smoke: .venv/bin/python scripts/train_grpo.py configs/grpo-vanilla-run3-smoke.yaml
 #   run:   .venv/bin/python scripts/train_grpo.py configs/grpo-vanilla-run3.yaml
 
 experiment_id: grpo-vanilla-run3
@@ -85,6 +88,7 @@ grpo:
   vllm_importance_sampling_mode: token_truncate
   use_liger_kernel: true
   logits_chunk_size: 2048
+  trim_trailing_padding: true   # skip each answer's padding before the forward pass (same math; train/chunked_logps.py)
   # length and order
   max_steps: 46                 # = code-side train tasks / 4 (see header)
   shuffle_dataset: false        # feed run3_train.json in its committed order
