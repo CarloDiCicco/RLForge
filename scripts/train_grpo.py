@@ -22,7 +22,13 @@ Generation engine (`grpo.use_vllm`):
     used by run #1 and the non-thinking baselines) is kept as .venv-torch212.
 
 Thinking mode (`enable_thinking: true`): the reward and the validation probe grade
-only the text after "</think>"; an answer with no "</think>" is a failure.
+only the text after the end of thinking ("</think>" for Qwen, "<channel|>" for
+Gemma 4; models/thinking_format.py); unfinished thinking is a failure.
+
+Gemma 4 (since 2026-12-05) needs three things Qwen did not, all set below:
+the reward re-decodes token ids (its thinking markers are special tokens), the
+tokenizer's eos is set to "<turn|>" (what the model ends a turn with), and the
+Liger loss is refused (it skips Gemma's final logit soft-cap).
 """
 
 from __future__ import annotations
@@ -45,6 +51,7 @@ from trl import GRPOConfig, GRPOTrainer  # noqa: E402
 from transformers import AutoTokenizer  # noqa: E402
 
 from rlforge.adapters.task_loader import load_tasks  # noqa: E402
+from rlforge.models.thinking_format import format_for_model  # noqa: E402
 from rlforge.prompt_template import build_prompt_for_task, check_prompt_templates  # noqa: E402
 from rlforge.train.grpo_config import GRPOExperimentConfig, load_grpo_config  # noqa: E402
 from rlforge.train.reward import VerifierReward  # noqa: E402
@@ -337,6 +344,32 @@ def _train(cfg, run_dir: Path, resume_from: str | None = None) -> None:
     print(f"[train_grpo] {len(dataset)} training prompts; "
           f"{cfg.grpo.num_generations} rollouts each")
 
+    # Pass the TOKENIZER explicitly. Left to itself, TRL calls AutoProcessor,
+    # which resolves Qwen3.5's multimodal processor (Qwen3VLVideoProcessor) and
+    # fails with "requires the Torchvision library". We generate text only, so the
+    # tokenizer is both sufficient and the right thing — installing torchvision to
+    # satisfy a video processor we never invoke would add a dependency (and a
+    # torch-version constraint) for nothing.
+    tokenizer = AutoTokenizer.from_pretrained(
+        cfg.model_id, revision=cfg.model_revision, trust_remote_code=True
+    )
+    fmt = format_for_model(cfg.model_id)
+    print(f"[train_grpo] thinking format: {fmt.name}")
+    if fmt.name == "gemma4_channel":
+        # Gemma's tokenizer says eos = "<eos>", but the instruct model ends a turn
+        # with "<turn|>" (vLLM stops on it: generation_config eos [1, 106, 50]).
+        # TRL marks an answer as cut off when its last id is not eos/pad
+        # (completions/clipped_ratio), so with "<eos>" every answer would count
+        # as cut off. Qwen's tokenizer already uses its end-of-turn token.
+        tokenizer.eos_token = "<turn|>"
+        if cfg.grpo.use_liger_kernel:
+            raise ValueError("Gemma 4 applies a final logit soft-cap (tanh, 30) that the Liger "
+                             "GRPO loss skips: set grpo.use_liger_kernel false (the sliced "
+                             "log-prob path applies the cap)")
+        if cfg.validation is not None:
+            raise ValueError("the validation probe still splits on '</think>' only; "
+                             "not supported for Gemma 4 yet")
+
     # Per-generation execution log, beside the checkpoints: the RL twin of the
     # benchmark's executions.jsonl, so a failed rollout can be diagnosed (wrong
     # answer vs truncated vs timeout) instead of only counted.
@@ -353,6 +386,8 @@ def _train(cfg, run_dir: Path, resume_from: str | None = None) -> None:
         # advances on completed steps.
         verbose=True,
         thinking=cfg.enable_thinking,
+        thinking_format=fmt,
+        tokenizer=tokenizer,
     )
     print(f"[train_grpo] reward: correctness={cfg.reward.correctness_weight} "
           f"length={cfg.reward.length_weight} "
@@ -459,16 +494,6 @@ def _train(cfg, run_dir: Path, resume_from: str | None = None) -> None:
         save_steps=cfg.grpo.save_steps,
         log_completions=cfg.grpo.log_completions,
         num_completions_to_print=cfg.grpo.num_completions_to_print,
-    )
-
-    # Pass the TOKENIZER explicitly. Left to itself, TRL calls AutoProcessor,
-    # which resolves Qwen3.5's multimodal processor (Qwen3VLVideoProcessor) and
-    # fails with "requires the Torchvision library". We generate text only, so the
-    # tokenizer is both sufficient and the right thing — installing torchvision to
-    # satisfy a video processor we never invoke would add a dependency (and a
-    # torch-version constraint) for nothing.
-    tokenizer = AutoTokenizer.from_pretrained(
-        cfg.model_id, revision=cfg.model_revision, trust_remote_code=True
     )
 
     probe = build_validation_probe(cfg, tasks, tokenizer, run_dir)

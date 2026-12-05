@@ -20,6 +20,10 @@ length x vocabulary to chunk x vocabulary. Under autograd each slice is
 recomputed in the backward pass (torch checkpoint), so the saving also holds
 when gradients are needed.
 
+Final logit soft-cap (Gemma 4: logits = 30 * tanh(logits / 30)) is applied here
+exactly as the model's own forward does, before the temperature; without it the
+log-probs would not match the policy vLLM samples from.
+
 Only the plain text path is replaced. Images, MoE auxiliary losses and the
 differentiable entropy bonus fall back to TRL's original implementation.
 
@@ -152,15 +156,23 @@ class ChunkedLogpsGRPOTrainer(GRPOTrainer):
         if log_entropy:
             compute_entropy = True
 
-        lm_head = self.accelerator.unwrap_model(model).get_output_embeddings()
+        unwrapped = self.accelerator.unwrap_model(model)
+        lm_head = unwrapped.get_output_embeddings()
         temperature = self.temperature
+        # Gemma's soft-cap lives in the text config (None for Qwen).
+        softcap = getattr(unwrapped.config.get_text_config(), "final_logit_softcapping", None)
+
+        def head_logits(h: torch.Tensor) -> torch.Tensor:
+            logits = lm_head(h)
+            if softcap:
+                logits = torch.tanh(logits / softcap) * softcap
+            return logits / temperature
         batch_size = batch_size or input_ids.size(0)
         all_logps, all_entropies = [], []
 
         def slice_logps(h: torch.Tensor, ids: torch.Tensor) -> torch.Tensor:
             # Same three operations as TRL, on `chunk` positions only.
-            logits = lm_head(h) / temperature
-            return selective_log_softmax(logits, ids)
+            return selective_log_softmax(head_logits(h), ids)
 
         for start in range(0, input_ids.size(0), batch_size):
             end = min(start + batch_size, input_ids.size(0))
@@ -181,7 +193,7 @@ class ChunkedLogpsGRPOTrainer(GRPOTrainer):
                     logps_parts.append(slice_logps(h, ids))
                 if compute_entropy:
                     with torch.no_grad():  # logging / masking only (bonus case handled above)
-                        ent_parts.append(entropy_from_logits(lm_head(h) / temperature))
+                        ent_parts.append(entropy_from_logits(head_logits(h)))
             all_logps.append(torch.cat(logps_parts, dim=1))
             if compute_entropy:
                 all_entropies.append(torch.cat(ent_parts, dim=1))

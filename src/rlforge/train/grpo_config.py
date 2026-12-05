@@ -42,7 +42,10 @@ class LoraConfigBlock(BaseModel):
     # All seven projections (attention + MLP). Restricting to attention-only is
     # common but measurably weaker for code tasks; the extra cost here is
     # negligible against the generation time.
-    target_modules: list[str] = Field(
+    # A list of module names, or one regex string (PEFT full-matches it). The
+    # regex form is for multimodal checkpoints such as Gemma 4, where the vision
+    # and audio towers also have q_proj/... modules that must stay frozen.
+    target_modules: list[str] | str = Field(
         default_factory=lambda: [
             "q_proj", "k_proj", "v_proj", "o_proj",
             "gate_proj", "up_proj", "down_proj",

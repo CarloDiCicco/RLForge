@@ -12,7 +12,8 @@ What is the same as the HF version (so the two are comparable):
 - model and pinned revision, the training prompt (build_prompt_for_task), chat
   template with enable_thinking=True, no system prompt;
 - sampling: temperature 0.6, top_p 0.95, top_k 20, min_p 0, no penalties;
-- grading: only the text after </think>; no </think> = no answer;
+- grading: only the text after the end of thinking (Qwen "</think>", Gemma 4
+  "<channel|>"; models/thinking_format.py); unfinished thinking = no answer;
 - record format and summary (pass rate, cut-off share, lengths, cap curve).
 
 What is new: EVERY answer's text is saved, including cut-off ones, plus a
@@ -38,20 +39,28 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from rlforge.adapters.task_loader import load_tasks  # noqa: E402
+from rlforge.models.thinking_format import QWEN, ThinkingFormat, format_for_model  # noqa: E402
 from rlforge.prompt_template import build_prompt_for_task, check_prompt_templates  # noqa: E402
 from rlforge.sandbox.base import SandboxConfig  # noqa: E402
 from rlforge.train.reward import VerifierReward  # noqa: E402
 
-THINK_END = "</think>"
+THINK_END = QWEN.end  # Qwen only; other families go through ThinkingFormat
+
+# Pinned revision per model (the default for --revision), so an eval can never
+# silently load whatever the hub repo holds today.
+PINNED = {
+    "Qwen/Qwen3.5-4B": "851bf6e806efd8d0a36b00ddf55e13ccb7b8cd0a",
+    "google/gemma-4-E2B-it": "4adf15748de9e1a0097b6274cee9c15836c41c37",
+    "google/gemma-4-E4B-it": "4ecc2ba63bcac23ba4a767fc87025b1450f84c9c",
+}
+# Model-card top_k for thinking mode (top_p 0.95 for both families).
+DEFAULT_TOP_K = {"qwen_think": 20, "gemma4_channel": 64}
 CURVE_CAPS = [2048, 4096, 6144, 8192, 12288, 16384, 24576, 32768]
 
 
-def split_thinking(text: str) -> tuple[str, str, bool]:
+def split_thinking(text: str, fmt: ThinkingFormat = QWEN) -> tuple[str, str, bool]:
     """Return (reasoning, answer, closed). closed=False: no answer was produced."""
-    if THINK_END not in text:
-        return text, "", False
-    reasoning, answer = text.split(THINK_END, 1)
-    return reasoning, answer, True
+    return fmt.split(text)
 
 
 def repeated_share(text: str, n: int = 30, stride: int = 10) -> float:
@@ -112,9 +121,12 @@ def merge_adapter(adapter: Path, base_dir: Path, out_dir: Path) -> dict:
         sys.exit(f"adapter has {len(lora)} tensors, expected 2 per module ({len(pairs)} modules)")
 
     out_dir.mkdir(parents=True, exist_ok=False)
-    index = json.loads((base_dir / "model.safetensors.index.json").read_text())
+    # Sharded checkpoints list their files in an index; Gemma 4 ships one file.
+    index_path = base_dir / "model.safetensors.index.json"
+    shards = (sorted(set(json.loads(index_path.read_text())["weight_map"].values()))
+              if index_path.exists() else ["model.safetensors"])
     done = set()
-    for shard in sorted(set(index["weight_map"].values())):
+    for shard in shards:
         tensors = {}
         with safe_open(str(base_dir / shard), "pt") as f:
             for k in f.keys():
@@ -145,7 +157,10 @@ def main() -> None:
     ap.add_argument("--rounds", type=int, default=4, help="answers per task")
     ap.add_argument("--max-new-tokens", type=int, default=32768)
     ap.add_argument("--seed", type=int, default=1234)
-    ap.add_argument("--revision", default="851bf6e806efd8d0a36b00ddf55e13ccb7b8cd0a")
+    ap.add_argument("--model", default="Qwen/Qwen3.5-4B", choices=sorted(PINNED))
+    ap.add_argument("--revision", default="", help="default: the pinned revision of --model")
+    ap.add_argument("--top-k", type=int, default=0,
+                    help="default: the model card's value (Qwen 20, Gemma 4 64)")
     # Sampling knobs, to compare settings against looping. Defaults = Qwen's
     # thinking-mode "precise coding" row; the "general" row is temperature 1.0,
     # presence_penalty 1.5 (model card: 0-2 reduces endless repetitions).
@@ -169,6 +184,9 @@ def main() -> None:
                          "(cached under --merged-dir) and evaluated instead of the untrained model")
     ap.add_argument("--merged-dir", default=str(Path.home() / "data/cache/merged"))
     args = ap.parse_args()
+    args.revision = args.revision or PINNED[args.model]
+    fmt = format_for_model(args.model)
+    args.top_k = args.top_k or DEFAULT_TOP_K[fmt.name]
 
     # vLLM compiles some GPU code on first use with `ninja`, which lives in this
     # environment's bin/ folder. Started by full path (no `activate`), that folder
@@ -200,9 +218,10 @@ def main() -> None:
     git = subprocess.run(["git", "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
     dirty = bool(subprocess.run(["git", "status", "--porcelain", "src", "scripts"],
                                 capture_output=True, text=True).stdout.strip())
-    sampling = {"temperature": args.temperature, "top_p": 0.95, "top_k": 20, "min_p": 0.0,
+    sampling = {"temperature": args.temperature, "top_p": 0.95, "top_k": args.top_k, "min_p": 0.0,
                 "presence_penalty": args.presence_penalty, "repetition_penalty": 1.0}
     meta = {"args": vars(args), "sampling": sampling, "enable_thinking": True, "engine": "vllm",
+            "thinking_format": fmt.name,
             "vllm": vllm.__version__, "torch": torch.__version__, "n_tasks": len(ids),
             "git_commit": git, "git_dirty": dirty, "started_at": stamp,
             "prompt_templates": {"declared": declared, "counts": template_counts}}
@@ -210,11 +229,11 @@ def main() -> None:
     print(f"[length-study-vllm] {len(ids)} tasks x {args.rounds} rounds, cap {args.max_new_tokens}, -> {out}",
           flush=True)
 
-    model, revision = "Qwen/Qwen3.5-4B", args.revision
+    model, revision = args.model, args.revision
     if args.adapter:
         from huggingface_hub import snapshot_download
         adapter = Path(args.adapter).resolve()
-        base_dir = Path(snapshot_download("Qwen/Qwen3.5-4B", revision=args.revision))
+        base_dir = Path(snapshot_download(args.model, revision=args.revision))
         # one cached merge per adapter folder: <run>__<checkpoint>
         merged = Path(args.merged_dir) / f"{adapter.parent.name}__{adapter.name}"
         if not (merged / "merge_info.json").exists():
@@ -240,13 +259,15 @@ def main() -> None:
     # would lose everything on a crash.)
     for rnd in range(args.rounds):
         # Own seed per answer so rounds are different samples, and reproducible.
+        # Markers that are special tokens (Gemma 4) are deleted by vLLM's default
+        # decode; keep them in the text so the split can find them.
         params = [SamplingParams(max_tokens=args.max_new_tokens, seed=args.seed + 1000 * rnd + i,
-                                 **sampling)
+                                 skip_special_tokens=not fmt.special_markers, **sampling)
                   for i in range(len(ids))]
         t0 = time.time()
         outputs = llm.chat(messages, params, chat_template_kwargs={"enable_thinking": True}, use_tqdm=True)
         gen_s += time.time() - t0
-        rows = grade_round(rnd, ids, outputs, tasks, tok, grader)
+        rows = grade_round(rnd, ids, outputs, tasks, tok, grader, fmt)
         for r in rows:  # which prompt format produced this answer
             r["prompt_template_id"] = built[r["task_id"]][1]
         with open(out / "answers.jsonl", "a") as f:
@@ -261,13 +282,13 @@ def main() -> None:
     write_summary(records, gen_s, args, out)
 
 
-def grade_round(rnd, ids, outputs, tasks, tok, grader) -> list[dict]:
-    """Grade one round: only the text after </think> counts as the answer."""
+def grade_round(rnd, ids, outputs, tasks, tok, grader, fmt: ThinkingFormat = QWEN) -> list[dict]:
+    """Grade one round: only the text after the end of thinking counts as the answer."""
     rows = []
     for tid, o in zip(ids, outputs):
         c = o.outputs[0]
         text = c.text
-        reasoning, answer, closed = split_thinking(text)
+        reasoning, answer, closed = split_thinking(text, fmt)
         rec = {"round": rnd, "task_id": tid, "difficulty": tasks[tid].metadata.get("difficulty"),
                "completion_tokens": len(c.token_ids), "hit_token_cap": c.finish_reason == "length",
                "closed_thinking": closed,

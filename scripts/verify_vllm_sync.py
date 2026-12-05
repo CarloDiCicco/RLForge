@@ -27,6 +27,15 @@ the others; the copy does not care about the values.
 
 Usage (repo root, GPU free, ~10 min):
     .venv/bin/python scripts/verify_vllm_sync.py
+    .venv/bin/python scripts/verify_vllm_sync.py --config configs/grpo-gemma4-e2b-smoke.yaml
+
+For Gemma 4 the same test also checks the final logit soft-cap: the trainer's
+sliced log-probs apply it (train/chunked_logps.py); if they did not, the gap
+would be large in every column, the matching state included.
+
+Prompts: the run's first two training tasks, rendered with the model's OWN chat
+template (since 2026-12-05; before, a logged Qwen prompt was reused, which would
+give Gemma text in Qwen's format).
 """
 
 from __future__ import annotations
@@ -38,7 +47,6 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-import pandas as pd  # noqa: E402
 import torch  # noqa: E402
 from datasets import Dataset  # noqa: E402
 from huggingface_hub import snapshot_download  # noqa: E402
@@ -46,6 +54,8 @@ from peft import LoraConfig  # noqa: E402
 from transformers import AutoTokenizer  # noqa: E402
 from trl import GRPOConfig  # noqa: E402
 
+from rlforge.adapters.task_loader import load_tasks  # noqa: E402
+from rlforge.prompt_template import build_prompt_for_task  # noqa: E402
 from rlforge.train.chunked_logps import ChunkedLogpsGRPOTrainer  # noqa: E402
 from rlforge.train.grpo_config import load_grpo_config  # noqa: E402
 
@@ -93,21 +103,24 @@ def build_trainer(cfg, prompts, max_tokens, out_dir):
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--config", default="configs/grpo-vanilla-run3.yaml")
-    ap.add_argument("--completions", default="runs/train/20261121T232950Z-grpo-vanilla-run3-smoke/"
-                                             "completions/completions_00001.parquet",
-                    help="any logged step; its first two task prompts are used")
     ap.add_argument("--max-tokens", type=int, default=512)
     ap.add_argument("--sigma", type=float, default=0.005, help="std of the random LoRA B")
     ap.add_argument("--out-dir", default=None, help="trainer output dir (nothing is saved); default: a temp dir")
     args = ap.parse_args()
     cfg = load_grpo_config(args.config)
 
-    d = pd.read_parquet(args.completions)
-    prompt_texts = [d.prompt[0], d.prompt[8]]  # two different tasks (rows come in groups of 8)
+    import json
+    train_ids = json.loads(Path(cfg.train_split).read_text())[:2]
+    tasks = {t.task_id: t for t in load_tasks(cfg.tasks_file) if t.task_id in set(train_ids)}
     out_dir = args.out_dir or tempfile.mkdtemp(prefix="vllm_sync_")
     trainer, tok = build_trainer(cfg, [[{"role": "user", "content": "x"}]] * 2, args.max_tokens, out_dir)
     model, vg = trainer.model, trainer.vllm_generation
-    prompt_ids = [tok(p, add_special_tokens=False).input_ids for p in prompt_texts]
+    prompt_ids = [tok.apply_chat_template(
+        [{"role": "user", "content": build_prompt_for_task(tasks[t])[0]}], tokenize=True,
+        add_generation_prompt=True, enable_thinking=cfg.enable_thinking, return_dict=False)
+        for t in train_ids]
+    softcap = getattr(model.config.get_text_config(), "final_logit_softcapping", None)
+    print(f"model {cfg.model_id}; final logit soft-cap: {softcap}")
     print(f"vLLM: colocate, memory share {vg.gpu_memory_utilization}, sleep mode {vg.enable_sleep_mode}, "
           f"max length {vg.max_model_length}; LoRA B ~ N(0, {args.sigma})")
     lora_b = [(n, p) for n, p in model.named_parameters() if "lora_B" in n]

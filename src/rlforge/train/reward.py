@@ -54,8 +54,10 @@ from pathlib import Path
 
 from rlforge.extract.extractor import extract_code
 
-# End of the reasoning block in thinking mode (see VerifierReward(thinking=True)).
-THINK_END = "</think>"
+# Where the reasoning ends in thinking mode, per model family (Qwen "</think>",
+# Gemma 4 "<channel|>"); see models/thinking_format.py and VerifierReward(thinking=True).
+from rlforge.models.thinking_format import QWEN, ThinkingFormat
+THINK_END = QWEN.end  # kept for callers that import it (Qwen only)
 from rlforge.sandbox import make_sandbox
 from rlforge.sandbox.base import SandboxConfig
 from rlforge.schema.task import CodeTask
@@ -116,6 +118,8 @@ class VerifierReward:
         execution_log_path: str | Path | None = None,
         verbose: bool = False,
         thinking: bool = False,
+        thinking_format: ThinkingFormat | None = None,
+        tokenizer: object | None = None,
         allow_legacy: bool = False,
     ) -> None:
         """
@@ -139,6 +143,12 @@ class VerifierReward:
                 written while reasoning would be graded as the answer. So only the
                 text after the first "</think>" is graded, and a completion without
                 one (cut off mid-reasoning) is a failure of type "no_answer".
+            thinking_format: the model family's markers (default Qwen's). For a
+                format whose markers are special tokens (Gemma 4), TRL's decoded
+                text has lost them, so the reward re-decodes `completion_ids`
+                with the markers kept; that needs `tokenizer`.
+            tokenizer: the policy's tokenizer; required when the format's
+                markers are special tokens.
         """
         if max_workers < 1:
             raise ValueError(f"max_workers must be >= 1, got {max_workers}")
@@ -165,6 +175,11 @@ class VerifierReward:
         # False so a reward can never come from the hackable path.
         self.allow_legacy = allow_legacy
         self.thinking = thinking
+        self.thinking_format = thinking_format or QWEN
+        if thinking and self.thinking_format.special_markers and tokenizer is None:
+            raise ValueError(f"thinking format {self.thinking_format.name} uses special-token "
+                             "markers: pass the tokenizer so completions can be re-decoded")
+        self._tokenizer = tokenizer
         # Print a per-task breakdown after each graded batch. On for real runs: TRL's
         # progress bar only advances when a whole optimizer step completes, which here
         # means ~23 minutes of total silence per step. Off by default so the unit
@@ -198,6 +213,15 @@ class VerifierReward:
         # ([{"role": "assistant", "content": "..."}]) instead of a string. Grade
         # the assistant text either way, so the reward is format-independent.
         completions = [_completion_text(c) for c in (completions or [])]
+        if self.thinking and self.thinking_format.special_markers:
+            # TRL decoded with skip_special_tokens=True, which deletes Gemma's
+            # thinking markers; rebuild each text from its ids with them kept.
+            ids = kwargs.get("completion_ids")
+            if not isinstance(ids, list) or len(ids) != len(completions):
+                raise ValueError("thinking format with special-token markers needs "
+                                 "`completion_ids` (one per completion) from the trainer")
+            completions = [self._tokenizer.decode(list(i), skip_special_tokens=False)
+                           for i in ids]
         task_ids = kwargs.get("task_id")
         if not isinstance(task_ids, list) or len(task_ids) != len(completions):
             raise ValueError(
@@ -365,10 +389,11 @@ class VerifierReward:
             "completion_chars": len(completion),
         }
         if self.thinking:
-            if THINK_END not in completion:
+            _, answer, closed = self.thinking_format.split(completion)
+            if not closed:  # cut off while reasoning: no answer at all
                 rec["failure_type"] = "no_answer"
                 return rec
-            completion = completion.split(THINK_END, 1)[1]
+            completion = answer
         try:
             res = extract_code(completion)
             rec["extraction_status"] = res.status
