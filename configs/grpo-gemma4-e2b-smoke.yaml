@@ -1,0 +1,90 @@
+# SMOKE run for Gemma 4 E2B (2026-12-05): checks the pipeline on the new model
+# family before any real run. Copy of grpo-vanilla-run3-smoke.yaml (same tasks:
+# the first 3 steps of run3_train.json, same algorithm, same 32k cap); changed:
+#   - model: google/gemma-4-E2B-it, pinned revision;
+#   - top_k 64 (Gemma model card; temperature 1.0 and top_p 0.95 already match);
+#   - LoRA as one regex on the TEXT model only: the vision/audio towers of the
+#     multimodal checkpoint also have q_proj/... and stay frozen. Same seven
+#     projection types as Qwen's attention+MLP; Gemma has no linear-attention
+#     layers, and its kv-shared layers have no k_proj/v_proj;
+#   - use_liger_kernel false: Liger skips Gemma's final logit soft-cap; the sliced
+#     log-prob path applies it (train/chunked_logps.py).
+# The tasks were picked as "mixed" for Qwen, not for Gemma: fine for a smoke run,
+# not for a real one (the real run re-filters the pool with Gemma).
+#
+# Usage (repo root, inside tmux):
+#   .venv/bin/python scripts/train_grpo.py configs/grpo-gemma4-e2b-smoke.yaml
+
+experiment_id: grpo-gemma4-e2b-smoke
+seed: 0
+model_id: google/gemma-4-E2B-it
+model_revision: 4adf15748de9e1a0097b6274cee9c15836c41c37
+enable_thinking: true
+
+tasks_file: data/run3_pool.jsonl
+train_split: data/splits/run3_train.json     # ORDERED: 4 code side + 4 cut-off per 8
+eval_split: data/splits/run3_test.json       # provenance only, never read
+# Task shapes trained on: the test has both (AtCoder stdin/stdout, LeetCode
+# functions). Startup stops if a training prompt uses any other template;
+# counts per template go to <run>/prompt_templates.json.
+prompt_templates: [stdio_instruct_v1, generic_instruct_v1]
+
+out_dir: runs/train
+
+lora:
+  r: 32
+  lora_alpha: 64
+  lora_dropout: 0.0
+  target_modules: 'model\.language_model\.layers\.\d+\.(self_attn\.(q|k|v|o)_proj|mlp\.(gate|up|down)_proj)'
+
+grpo:
+  # sampling: the model learns from answers it wrote itself (as run #2)
+  temperature: 1.0
+  top_p: 0.95
+  top_k: 64
+  min_p: 0.0
+  presence_penalty: 0.0
+  max_completion_length: 32768
+  num_generations: 8
+  # objective: vanilla GRPO, no KL
+  beta: 0.0
+  loss_type: grpo
+  scale_rewards: group
+  mask_truncated_completions: false
+  # optimization
+  learning_rate: 2.0e-5
+  lr_scheduler_type: constant_with_warmup
+  warmup_steps: 3
+  tasks_per_update: 8
+  per_device_train_batch_size: 1
+  generation_batch_size: 64     # 8 tasks x 8 answers = one step
+  gradient_checkpointing: true
+  max_memory_fraction: 0.85
+  # generation engine
+  use_vllm: true
+  vllm_gpu_memory_utilization: 0.55
+  vllm_enable_sleep_mode: true
+  vllm_importance_sampling_correction: true
+  vllm_importance_sampling_mode: token_truncate
+  use_liger_kernel: false     # Liger skips Gemma's logit soft-cap
+  logits_chunk_size: 2048
+  trim_trailing_padding: true   # skip each answer's padding before the forward pass (same math; train/chunked_logps.py)
+  # length and order
+  max_steps: 3                  # SMOKE (real run: 46)
+  shuffle_dataset: false        # feed run3_train.json in its committed order
+  # logging / saving
+  logging_steps: 1
+  save_steps: 10                # full checkpoints, for resuming
+  snapshot_every_steps: 2       # LoRA-only, for the learning curve
+
+reward:
+  correctness_weight: 1.0
+  length_weight: 0.0
+  overlong_buffer: 0
+  max_workers: 8
+
+sandbox_config:
+  backend: bwrap
+  timeout_s: 60.0
+  cpu_s: 60
+  mem_mb: 8192
