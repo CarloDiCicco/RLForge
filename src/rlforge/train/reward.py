@@ -194,6 +194,10 @@ class VerifierReward:
         # came from. Not the optimizer step: with gradient accumulation the trainer
         # calls the reward once per generation batch, several times per step.
         self._call_count = 0
+        # Optimizer step the next batch belongs to, set by the trainer callback at
+        # each step begin (None outside training). Written into every execution
+        # row so a resumed run can tell the steps apart without counting calls.
+        self.step: int | None = None
 
     # ── the TRL entry point ────────────────────────────────────────────────────
 
@@ -305,8 +309,10 @@ class VerifierReward:
         try:
             with self._log_path.open("a", encoding="utf-8") as fh:
                 for rec, reward in zip(graded, rewards):
-                    fh.write(json.dumps({**rec, "reward": reward,
-                                         "reward_call": self._call_count}) + "\n")
+                    row = {**rec, "reward": reward, "reward_call": self._call_count}
+                    if self.step is not None:
+                        row["step"] = self.step
+                    fh.write(json.dumps(row) + "\n")
         except OSError:
             # Logging must never take down a training run.
             pass
@@ -385,6 +391,8 @@ class VerifierReward:
             "failure_type": "extraction",
             "extraction_status": None,
             "exec_time_s": None,
+            "timeout_kind": None,
+            "cpu_time_s": None,
             "stderr": "",
             "completion_chars": len(completion),
         }
@@ -426,6 +434,9 @@ class VerifierReward:
             rec["code_chars"] = len(res.code)
             rec["suspicious"] = suspicious_patterns(res.code)
             rec["exec_time_s"] = round(result.execution_time_s, 4)
+            # "cpu" = too slow (model), "wall" = waited/hung (load or a hang); None if no timeout.
+            rec["timeout_kind"] = getattr(result, "timeout_kind", None)
+            rec["cpu_time_s"] = getattr(result, "cpu_time_s", None)
             rec["failure_type"] = getattr(
                 result.failure_type, "value", str(result.failure_type)
             )

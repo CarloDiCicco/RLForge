@@ -55,6 +55,30 @@ class SandboxConfig(BaseModel):
     # Max child processes (RLIMIT_NPROC) — 0 means the code may not fork at all,
     # blocking fork bombs and subprocess spawning at the OS level.
     nproc: int = Field(default=0, ge=0)
+    # Run graded code on the fastest CPU cores only (sched_setaffinity). The DGX
+    # Spark has 10 fast (Cortex-X925, 3.9 GHz) and 10 slow (Cortex-A725, 2.8 GHz)
+    # cores; with several answers graded at once, code that lands on a slow core
+    # uses more CPU time, so a borderline solution passes or times out depending
+    # on where it ran (2026-12-05: 1-5 of 444 verdicts changed at 16 workers).
+    # Pinned, a verdict no longer depends on load. Keep parallel graders <= the
+    # number of fast cores. False = the old behaviour (any core).
+    fast_cores_only: bool = Field(default=False)
+    # Which clock the stdin/stdout suite's time budget is counted on (2026-12-06).
+    #   "wall": timeout_s of clock time for the whole suite (the original rule).
+    #   "cpu":  cpu_s of COMPUTING time summed over the suite's tests; timeout_s is
+    #           then only a safety net for programs that sleep or hang. Clock time
+    #           grows when other processes share the cores (seen in the Gemma sweep:
+    #           code that runs in 37 s alone went past 60 s under load); computing
+    #           time does not, so the verdict no longer depends on machine load.
+    #   "lcb":  LiveCodeBench's official rule (lcb_runner, 2026-12-06): timeout_s of
+    #           clock time PER TEST CASE (LiveCodeBench: 6 s), stopping at the first
+    #           failure, plus its overall limit (timeout_s + 1) x tests + 5 s per
+    #           answer for stuck cases. Function suites: timeout_s to define the
+    #           solution, then timeout_s per call. cpu_s is only a runaway backstop
+    #           and must exceed the overall limit.
+    # Function-call (assert) suites under "wall"/"cpu" run in one process whose
+    # RLIMIT_CPU (cpu_s) is the computing-time limit; timeout_s is its clock limit.
+    time_limit: Literal["wall", "cpu", "lcb"] = Field(default="wall")
 
     @property
     def sandbox_config_id(self) -> str:
@@ -68,8 +92,29 @@ class SandboxConfig(BaseModel):
             f"{self.backend}|t={self.timeout_s}|m={self.mem_mb}|c={self.cpu_s}"
             f"|f={self.fsize_mb}|n={self.nproc}"
         )
+        if self.fast_cores_only:  # appended only when set: older ids stay unchanged
+            payload += "|fast"
+        if self.time_limit != "wall":  # same: only a non-default rule changes the id
+            payload += f"|time={self.time_limit}"
         digest = hashlib.sha256(payload.encode()).hexdigest()[:8]
         return f"{self.backend}-{digest}"
+
+
+def standard_grading_config() -> SandboxConfig:
+    """THE grader settings of the Gemma-era work (2026-12-06): every eval and
+    training run uses exactly these, so their numbers are comparable.
+
+    - time: LiveCodeBench's official rule (time_limit "lcb"): 6 s of clock time per
+      test case, plus LiveCodeBench's overall limit (6 + 1) x tests + 5 s. Copied
+      from the benchmark we report on, so scores follow its convention; its README
+      states the time limits cause < 0.5 points of variation;
+    - cpu_s 3600: only a runaway backstop (never binding under the clock limits);
+    - memory 8 GB per process (LiveCodeBench sets none; kept as a safety cap);
+      graded code pinned to the fast cores (keep parallel graders <= 10).
+    Training configs must set the same values (tests/test_lcb_time_rule.py).
+    """
+    return SandboxConfig(backend="bwrap", time_limit="lcb", timeout_s=6.0, cpu_s=3600,
+                         mem_mb=8192, fast_cores_only=True)
 
 
 @runtime_checkable

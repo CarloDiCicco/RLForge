@@ -120,7 +120,7 @@ def generate_chat_batch(
 
 
 def make_vllm_generate_fn(get_trainer, cfg: ValidationBlock, *, enable_thinking: bool,
-                          max_new_tokens: int) -> GenerateFn:
+                          max_new_tokens: int, skip_special_tokens: bool = True) -> GenerateFn:
     """Probe generation on the trainer's own colocated vLLM engine.
 
     Why: at thinking-mode lengths (tens of thousands of tokens) HF generate() takes
@@ -137,12 +137,18 @@ def make_vllm_generate_fn(get_trainer, cfg: ValidationBlock, *, enable_thinking:
         sampling noise is held constant across probes, as in the HF path.
       - Sleep mode is restored afterwards, so the training loop finds the engine
         in the state it left it.
+      - skip_special_tokens=False for models whose thinking markers are special
+        tokens (Gemma 4): decoding them away would leave every answer "unclosed".
+      - All rounds in ONE engine call when `rounds` is given (2026-12-06): one
+        round at a time leaves the GPU mostly idle while the longest answer of the
+        round finishes; all rounds together take about as long as one. Seeds are
+        the same as round-by-round (seed + 1000 * round + task index).
     """
     from vllm import SamplingParams  # only importable in the vLLM environment
 
     calls = {"n": 0}
 
-    def generate(model, prompts: list[str]) -> list[Sample]:  # noqa: ANN001
+    def generate(model, prompts: list[str], rounds: int | None = None) -> list[Sample]:  # noqa: ANN001
         trainer = get_trainer()
         vg = trainer.vllm_generation
         step = trainer.state.global_step
@@ -151,19 +157,22 @@ def make_vllm_generate_fn(get_trainer, cfg: ValidationBlock, *, enable_thinking:
             trainer._last_loaded_step = step
         if vg.enable_sleep_mode:
             vg.llm.wake_up(tags=["kv_cache"])
-        rnd = calls["n"] % cfg.samples_per_task
-        calls["n"] += 1
+        if rounds is None:  # one round per call (the round counter picks the seeds)
+            round_ids = [calls["n"] % cfg.samples_per_task]
+            calls["n"] += 1
+        else:               # all rounds at once, round-major order
+            round_ids = list(range(rounds))
         try:
             params = [
                 SamplingParams(
                     max_tokens=max_new_tokens, temperature=cfg.temperature, top_p=cfg.top_p,
                     top_k=cfg.top_k, min_p=cfg.min_p, presence_penalty=cfg.presence_penalty,
-                    seed=cfg.seed + 1000 * rnd + i,
+                    seed=cfg.seed + 1000 * rnd + i, skip_special_tokens=skip_special_tokens,
                 )
-                for i in range(len(prompts))
+                for rnd in round_ids for i in range(len(prompts))
             ]
             outputs = vg.llm.chat(
-                [[{"role": "user", "content": p}] for p in prompts], params,
+                [[{"role": "user", "content": p}] for _ in round_ids for p in prompts], params,
                 # Progress bar on: a probe round at thinking lengths takes ~1 h, and
                 # without it nothing is printed until the round ends.
                 chat_template_kwargs={"enable_thinking": enable_thinking}, use_tqdm=True,
@@ -177,6 +186,7 @@ def make_vllm_generate_fn(get_trainer, cfg: ValidationBlock, *, enable_thinking:
             for o in outputs
         ]
 
+    generate.all_rounds = True  # ValidationProbe.run asks for every round in one call
     return generate
 
 
@@ -249,8 +259,12 @@ class ValidationProbe(TrainerCallback):
 
     def on_train_begin(self, args, state, control, model=None, **kwargs):  # noqa: ANN001
         # Step 0 = the untrained policy, measured by the same procedure as every
-        # later point. This is the reference the curve is read against.
-        self.run(state.global_step, model)
+        # later point. This is the reference the curve is read against. Optional
+        # (cfg.at_start): runs sharing a starting point reuse one measurement.
+        # Only at a true step 0: on --resume the step counter is restored before
+        # this hook fires, and that step was already probed by the crashed run.
+        if self._cfg.at_start and state.global_step == 0:
+            self.run(state.global_step, model)
 
     def on_step_end(self, args, state, control, model=None, **kwargs):  # noqa: ANN001
         step = state.global_step
@@ -282,10 +296,20 @@ class ValidationProbe(TrainerCallback):
             # at a time so progress is visible and written to disk as it happens:
             # a full probe takes tens of minutes, and silence that long is
             # indistinguishable from a hang.
+            all_rounds = getattr(self._generate, "all_rounds", False)
+            if all_rounds:  # vLLM: every round in one engine call (see make_vllm_generate_fn)
+                t_g = time.time()
+                flat = self._generate(model, prompts, rounds=k)
+                t_gen += time.time() - t_g
+                print(f"[val] step {step}: generated {len(flat)} answers in "
+                      f"{t_gen / 60:.1f} min; grading round by round", flush=True)
             for rnd in range(k):
                 t_round = time.time()
-                samples = self._generate(model, prompts)
-                t_gen += time.time() - t_round
+                if all_rounds:
+                    samples = flat[rnd * n_tasks:(rnd + 1) * n_tasks]
+                else:
+                    samples = self._generate(model, prompts)
+                    t_gen += time.time() - t_round
                 with ThreadPoolExecutor(max_workers=self._grader.max_workers) as pool:
                     graded = list(pool.map(
                         self._grader.grade, self._task_ids, [s[0] for s in samples]))

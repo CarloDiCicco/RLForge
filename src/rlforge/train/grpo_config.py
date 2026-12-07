@@ -296,6 +296,11 @@ class ValidationBlock(BaseModel):
     # Probe at step 0 (the untrained reference), then every N optimizer steps, and
     # at the last step. Checkpoints should be saved on the same steps.
     every_steps: int = Field(ge=1)
+    # Probe the untrained policy at step 0 (2026-12-06: optional). Turn it off only
+    # when an earlier run already measured the SAME starting point: same base model
+    # and revision, validation split, sampling, seed, max tokens and grader
+    # version. Then reuse that run's step-0 line of val_summary.jsonl (~35 min saved).
+    at_start: bool = Field(default=True)
     # Answers sampled per task. More = a steadier number, linearly more time.
     samples_per_task: int = Field(default=4, ge=1)
     batch_size: int = Field(default=16, ge=1)
@@ -358,6 +363,11 @@ class GRPOExperimentConfig(BaseModel):
             backend="bwrap", timeout_s=60.0, cpu_s=60, mem_mb=8192
         )
     )
+    # Grader version this run is meant for (verify/runner.py GRADER_VERSION).
+    # When set, the run refuses to start on any other grader, so runs compared in
+    # one experiment cannot silently use different grading. Recorded in
+    # config_resolved.json either way.
+    grader_version: str | None = Field(default=None)
     # PARENT folder for runs. Each launch creates its own fresh subfolder
     # <out_dir>/<UTC timestamp>-<experiment_id> (train/run_dir.py), so relaunching a
     # config never mixes into an earlier run. Same meaning as the eval pipeline's

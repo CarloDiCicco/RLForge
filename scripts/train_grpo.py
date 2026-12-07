@@ -56,6 +56,7 @@ from rlforge.prompt_template import build_prompt_for_task, check_prompt_template
 from rlforge.train.grpo_config import GRPOExperimentConfig, load_grpo_config  # noqa: E402
 from rlforge.train.reward import VerifierReward  # noqa: E402
 from rlforge.train.run_dir import create_run_dir, finish_run, write_run_provenance  # noqa: E402
+from rlforge.train.resume import prepare_resume  # noqa: E402
 from rlforge.train.snapshots import LoraSnapshotCallback, snapshot_interval  # noqa: E402
 from rlforge.train.val_probe import ValidationProbe  # noqa: E402
 
@@ -90,6 +91,7 @@ class RewardStatsCallback(TrainerCallback):
         looked on the first real launch.
         """
         step = state.global_step + 1
+        self._reward.step = step  # tags this step's execution-log rows
         print(f"\n[step {step}/{args.max_steps}] generating "
               f"{self._reward_rollouts(args)} rollouts "
               f"(no output until generation finishes, ~20 min)", flush=True)
@@ -233,7 +235,11 @@ def setup_tensorboard_dir(run_dir: Path, experiment_id: str) -> Path:
     try:
         links = run_dir.parent.parent / "tb"
         links.mkdir(parents=True, exist_ok=True)
-        link = links / f"{datetime.now().strftime('%m%d-%H%M')}-{experiment_id}"
+        # A resumed run keeps its existing short name (same tb folder).
+        existing = [l for l in links.iterdir()
+                    if l.is_symlink() and l.resolve() == tb_dir.resolve()]
+        link = existing[0] if existing else \
+            links / f"{datetime.now().strftime('%m%d-%H%M')}-{experiment_id}"
         if not link.exists():
             link.symlink_to(os.path.relpath(tb_dir, links))
         print(f"[train_grpo] tensorboard name: {link.name}   (tensorboard --logdir {links})")
@@ -269,11 +275,19 @@ def build_validation_probe(cfg, tasks: dict, tokenizer, run_dir: Path) -> Valida
     prompts = {tid: build_prompt_for_task(tasks[tid])[0] for tid in val_ids}
     # A separate grader with NO execution log: validation answers must not be
     # mixed into the training rollouts' executions.jsonl. Same sandbox limits.
+    # Same thinking format as the training reward (Gemma: special-token markers,
+    # kept in the probe's text by the vLLM path below; 2026-12-06).
+    fmt = format_for_model(cfg.model_id)
+    if fmt.special_markers and not cfg.grpo.use_vllm:
+        raise ValueError("the HF-generate probe decodes without special tokens, which "
+                         "removes Gemma's thinking markers: use the vLLM engine")
     grader = VerifierReward(
         {tid: tasks[tid] for tid in val_ids},
         cfg.sandbox_config,
         max_workers=cfg.reward.max_workers,
         thinking=cfg.enable_thinking,
+        thinking_format=fmt,
+        tokenizer=tokenizer,
     )
     v = cfg.validation
     print(f"[train_grpo] validation probe: {len(val_ids)} tasks x {v.samples_per_task} "
@@ -296,6 +310,7 @@ def build_validation_probe(cfg, tasks: dict, tokenizer, run_dir: Path) -> Valida
         probe._generate = make_vllm_generate_fn(
             lambda: probe.trainer, v, enable_thinking=cfg.enable_thinking,
             max_new_tokens=cfg.grpo.max_completion_length,
+            skip_special_tokens=not fmt.special_markers,
         )
         print("[train_grpo] validation probe generates with the trainer's vLLM engine")
     return probe
@@ -303,14 +318,24 @@ def build_validation_probe(cfg, tasks: dict, tokenizer, run_dir: Path) -> Valida
 
 def main(config_path: str, resume_from: str | None = None) -> None:
     cfg = load_grpo_config(config_path)
-    # One fresh folder per launch (<out_dir>/<UTC timestamp>-<experiment_id>), with
-    # the config and provenance written BEFORE anything can fail. See run_dir.py.
-    run_dir = create_run_dir(cfg.out_dir, cfg.experiment_id)
-    write_run_provenance(run_dir, config_path, cfg, algorithm="grpo")
+    resume_step = 0
+    if resume_from is None:
+        # One fresh folder per launch (<out_dir>/<UTC timestamp>-<experiment_id>), with
+        # the config and provenance written BEFORE anything can fail. See run_dir.py.
+        run_dir = create_run_dir(cfg.out_dir, cfg.experiment_id)
+        write_run_provenance(run_dir, config_path, cfg, algorithm="grpo")
+    else:
+        # A resume continues IN the crashed run's folder: everything recorded after
+        # the checkpoint's step is moved to discarded_after_stepN/, so each step
+        # appears once (train/resume.py).
+        run_dir, resume_step = prepare_resume(resume_from, config_path,
+                                              calls_per_step=reward_calls_per_step(cfg))
+        print(f"[train_grpo] RESUMING in {run_dir} from step {resume_step}; records of "
+              f"later steps moved to {run_dir}/discarded_after_step{resume_step}*")
     print(f"[train_grpo] {cfg.experiment_id}")
     print(f"[train_grpo] run folder: {run_dir}")
     try:
-        _train(cfg, run_dir, resume_from)
+        _train(cfg, run_dir, resume_from, resume_step)
     except KeyboardInterrupt:
         finish_run(run_dir, "interrupted")
         raise
@@ -321,7 +346,13 @@ def main(config_path: str, resume_from: str | None = None) -> None:
     print(f"[train_grpo] done: {run_dir}")
 
 
-def _train(cfg, run_dir: Path, resume_from: str | None = None) -> None:
+def reward_calls_per_step(cfg) -> float:
+    """Reward calls per optimizer step: one call scores one generation batch."""
+    per_step = cfg.grpo.tasks_per_update * cfg.grpo.num_generations
+    return per_step / (cfg.grpo.generation_batch_size or per_step)
+
+
+def _train(cfg, run_dir: Path, resume_from: str | None = None, resume_step: int = 0) -> None:
     """Build the reward, trainer and dataset, then train. All output goes to run_dir."""
     setup_tensorboard_dir(run_dir, cfg.experiment_id)
 
@@ -353,6 +384,11 @@ def _train(cfg, run_dir: Path, resume_from: str | None = None) -> None:
     tokenizer = AutoTokenizer.from_pretrained(
         cfg.model_id, revision=cfg.model_revision, trust_remote_code=True
     )
+    from rlforge.verify.runner import GRADER_VERSION
+    if cfg.grader_version is not None and cfg.grader_version != GRADER_VERSION:
+        raise ValueError(f"config is for grader {cfg.grader_version}, the code is grader "
+                         f"{GRADER_VERSION}: runs compared in one experiment must share a grader")
+    print(f"[train_grpo] grader {GRADER_VERSION}, sandbox {cfg.sandbox_config.sandbox_config_id}")
     fmt = format_for_model(cfg.model_id)
     print(f"[train_grpo] thinking format: {fmt.name}")
     if fmt.name == "gemma4_channel":
@@ -366,9 +402,6 @@ def _train(cfg, run_dir: Path, resume_from: str | None = None) -> None:
             raise ValueError("Gemma 4 applies a final logit soft-cap (tanh, 30) that the Liger "
                              "GRPO loss skips: set grpo.use_liger_kernel false (the sliced "
                              "log-prob path applies the cap)")
-        if cfg.validation is not None:
-            raise ValueError("the validation probe still splits on '</think>' only; "
-                             "not supported for Gemma 4 yet")
 
     # Per-generation execution log, beside the checkpoints: the RL twin of the
     # benchmark's executions.jsonl, so a failed rollout can be diagnosed (wrong
@@ -394,6 +427,9 @@ def _train(cfg, run_dir: Path, resume_from: str | None = None) -> None:
           f"sandbox={cfg.sandbox_config.sandbox_config_id}")
     print(f"[train_grpo] execution log: {exec_log}")
     # Per-step VRAM trace, written into the run folder beside the checkpoints.
+    if resume_step:
+        # Keep reward_call counting from the start of the run, not of this process.
+        reward._call_count = round(resume_step * reward_calls_per_step(cfg))
     vram_log = run_dir / "vram.jsonl"
     stats_callback = RewardStatsCallback(reward, vram_log_path=vram_log)
     print(f"[train_grpo] vram log: {vram_log}")
@@ -561,9 +597,9 @@ def _train(cfg, run_dir: Path, resume_from: str | None = None) -> None:
           f"(beta={cfg.grpo.beta})")
 
     if resume_from is not None:
-        # Continue a crashed run from one of its checkpoints. This launch still
-        # gets its OWN new run folder; the optimizer, LR schedule, RNG and step
-        # counter are restored from the checkpoint. Recorded in run_meta via argv.
+        # Continue a crashed run from one of its checkpoints, in the same folder;
+        # the optimizer, LR schedule, RNG and step counter are restored from the
+        # checkpoint. Recorded in run_meta.json ("resumes").
         print(f"[train_grpo] RESUMING from {resume_from}")
     trainer.train(resume_from_checkpoint=resume_from)
 

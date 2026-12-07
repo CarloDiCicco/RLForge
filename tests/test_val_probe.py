@@ -92,6 +92,27 @@ def test_probe_scores_every_task_k_times_and_writes_records(tmp_path):
     assert summary[0]["step"] == 0 and summary[0]["pass_rate"] == 0.5
 
 
+def test_probe_all_rounds_in_one_call(tmp_path):
+    """vLLM path (2026-12-06): one call returns every round, round-major; the probe
+    must split it back into rounds and score the same as round-by-round."""
+    calls: list[int | None] = []
+
+    def gen(model, prompts, rounds=None):
+        calls.append(rounds)
+        # Round 0: both pass; round 1: only task a passes.
+        return [("GOOD" if (r == 0 or p == "prompt a") else "BAD", 5, False)
+                for r in range(rounds) for p in prompts]
+
+    gen.all_rounds = True
+    metrics = _probe(tmp_path, gen, k=2).run(0, _FakeModel())
+
+    assert calls == [2], "all rounds must come from a single call"
+    assert metrics["pass_rate"] == 0.75
+    records = [json.loads(l) for l in (tmp_path / "val_executions.jsonl").open()]
+    by = {(r["task_id"], r["sample"]): r["correctness"] for r in records}
+    assert by == {("T/a", 0): 1.0, ("T/b", 0): 1.0, ("T/a", 1): 1.0, ("T/b", 1): 0.0}
+
+
 def test_probe_restores_train_mode_and_rng(tmp_path):
     """The probe must not change what the training loop does next."""
 
@@ -247,3 +268,40 @@ def test_tensorboard_dir_and_short_symlink(tmp_path, monkeypatch):
     links = list((tmp_path / "runs" / "tb").iterdir())
     assert len(links) == 1 and links[0].name.endswith("-exp")
     assert links[0].is_symlink() and links[0].resolve() == tb_dir.resolve()
+
+
+def test_probe_at_start_can_be_turned_off(tmp_path):
+    """at_start=False: no probe at train begin (step 0 reused from an earlier run)."""
+    calls = []
+
+    def gen(model, prompts):
+        calls.append(1)
+        return [("GOOD", 3, False) for _ in prompts]
+
+    cfg = ValidationBlock(split="unused.json", every_steps=5, samples_per_task=1, at_start=False)
+    probe = ValidationProbe(prompts={"T/a": "prompt a"}, grader=_FakeGrader(), tokenizer=None,
+                            cfg=cfg, enable_thinking=False, max_new_tokens=16,
+                            out_dir=tmp_path, generate_fn=gen)
+    probe.on_train_begin(None, SimpleNamespace(global_step=0), None, model=_FakeModel())
+    assert calls == []
+    assert ValidationBlock(split="x", every_steps=5).at_start is True  # default unchanged
+
+
+def test_no_start_probe_when_resuming(tmp_path):
+    """--resume restores global_step before on_train_begin: that step was already
+    probed by the crashed run, so the start probe must not run again (only at a
+    true step 0)."""
+    calls = []
+
+    def gen(model, prompts):
+        calls.append(1)
+        return [("GOOD", 3, False) for _ in prompts]
+
+    cfg = ValidationBlock(split="unused.json", every_steps=5, samples_per_task=1)
+    probe = ValidationProbe(prompts={"T/a": "prompt a"}, grader=_FakeGrader(), tokenizer=None,
+                            cfg=cfg, enable_thinking=False, max_new_tokens=16,
+                            out_dir=tmp_path, generate_fn=gen)
+    probe.on_train_begin(None, SimpleNamespace(global_step=20), None, model=_FakeModel())
+    assert calls == []
+    probe.on_train_begin(None, SimpleNamespace(global_step=0), None, model=_FakeModel())
+    assert calls == [1]

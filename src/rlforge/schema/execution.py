@@ -43,6 +43,11 @@ class ExecutionResult(BaseModel):
     memory_peak_mb: float | None = None
     # Process exit code; None when the process was killed (e.g. timeout).
     exit_code: int | None = None
+    # Which limit stopped a timed-out run: "cpu" (CPU-seconds cap: the code was
+    # too slow, the model's fault) or "wall" (wall-clock limit: it was waiting,
+    # e.g. for a free core under load, or hung without computing). None when
+    # not a timeout. Added 2026-12-05 so load problems are visible in the logs.
+    timeout_kind: str | None = None
 
 
 class ExecutionRecord(BaseModel):

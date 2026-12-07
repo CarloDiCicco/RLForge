@@ -24,6 +24,7 @@ a code model run thousands of times. Layer C tightens it further.
 
 from __future__ import annotations
 
+import os
 import resource
 import subprocess
 import sys
@@ -104,6 +105,8 @@ def _make_limit_preexec(config: SandboxConfig, *, apply_nproc: bool = True):
     """
     mem_bytes = config.mem_mb * _MB
     cpu_s = config.cpu_s
+    # Computed here, before the fork: the preexec context must stay trivial.
+    cores = fast_cores() if config.fast_cores_only else None
     fsize_bytes = config.fsize_mb * _MB
     nproc = config.nproc
 
@@ -118,8 +121,89 @@ def _make_limit_preexec(config: SandboxConfig, *, apply_nproc: bool = True):
         # Max processes: 0 blocks fork/spawn. Skipped for bwrap (see docstring).
         if apply_nproc:
             resource.setrlimit(resource.RLIMIT_NPROC, (nproc, nproc))
+        # Fast cores only (SandboxConfig.fast_cores_only); inherited by bwrap's
+        # child, the interpreter that runs the candidate.
+        if cores is not None:
+            os.sched_setaffinity(0, cores)
 
     return _set_limits
+
+
+_READ_CHUNK = 1 << 20      # bytes per os.read of the child's stdout/stderr
+_PIPE_SIZE = 1 << 20       # pipe capacity asked of the kernel (default 64 KB)
+
+
+def _run_captured(cmd: list[str], *, stdin_file, timeout: float, cwd: str,
+                  preexec_fn) -> subprocess.CompletedProcess:
+    """subprocess.run(capture_output=True, timeout=...) with 1 MB reads (2026-12-05).
+
+    subprocess.communicate() reads 32 KB per loop turn and re-takes the GIL each
+    turn. With other busy threads in this process (vLLM client, trainer) every
+    turn waits, and a 72 MB program output took ~40 s instead of 2 s: close to
+    the time limit, so a false-timeout risk. Here the pipes are enlarged to 1 MB
+    and read 1 MB at a time: ~30x fewer turns. Same contract as subprocess.run:
+    on timeout the child is SIGKILLed, reaped, and TimeoutExpired carries the
+    output read so far.
+    """
+    import fcntl
+    import selectors
+
+    proc = subprocess.Popen(cmd, stdin=stdin_file, stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE, cwd=cwd, preexec_fn=preexec_fn)
+    deadline = time.monotonic() + timeout
+    chunks: dict[int, list[bytes]] = {proc.stdout.fileno(): [], proc.stderr.fileno(): []}
+    with selectors.DefaultSelector() as sel:
+        for f in (proc.stdout, proc.stderr):
+            try:  # best effort: falls back to the default size if refused
+                fcntl.fcntl(f.fileno(), fcntl.F_SETPIPE_SZ, _PIPE_SIZE)
+            except OSError:
+                pass
+            sel.register(f, selectors.EVENT_READ)
+        timed_out = False
+        while sel.get_map():
+            left = deadline - time.monotonic()
+            if left <= 0:
+                timed_out = True
+                break
+            for key, _ in sel.select(timeout=left):
+                data = os.read(key.fd, _READ_CHUNK)
+                if data:
+                    chunks[key.fd].append(data)
+                else:  # EOF on this pipe
+                    sel.unregister(key.fileobj)
+    out = b"".join(chunks[proc.stdout.fileno()])
+    err = b"".join(chunks[proc.stderr.fileno()])
+    proc.stdout.close()
+    proc.stderr.close()
+    if not timed_out:
+        # Both pipes closed: the child is exiting; wait for it within the budget.
+        try:
+            proc.wait(timeout=max(0.0, deadline - time.monotonic()) + 1.0)
+        except subprocess.TimeoutExpired:
+            timed_out = True
+    if timed_out:
+        proc.kill()
+        proc.wait()
+        raise subprocess.TimeoutExpired(cmd, timeout, output=out, stderr=err)
+    return subprocess.CompletedProcess(cmd, proc.returncode, out, err)
+
+
+def fast_cores() -> set[int]:
+    """CPUs with the highest maximum clock (the big cores of a big.LITTLE CPU).
+
+    Read from cpufreq; on a machine where every core has the same maximum this
+    is simply all cores. Raises if the information is missing, rather than
+    silently grading on whatever core.
+    """
+    freqs = {}
+    for cpu in sorted(os.sched_getaffinity(0)):
+        f = Path(f"/sys/devices/system/cpu/cpu{cpu}/cpufreq/cpuinfo_max_freq")
+        if f.exists():
+            freqs[cpu] = int(f.read_text())
+    if not freqs:
+        raise RuntimeError("fast_cores_only: no cpufreq information to find the fast cores")
+    top = max(freqs.values())
+    return {c for c, f in freqs.items() if f == top}
 
 
 class SubprocessSandbox:
@@ -173,15 +257,25 @@ class SubprocessSandbox:
                 tmp.write(script)
                 tmp_path = Path(tmp.name)
 
-            with tempfile.TemporaryDirectory() as work_dir:
+            # stdin comes from an anonymous temp file, not a pipe (2026-12-05).
+            # With a pipe, subprocess.communicate() writes the input 512 bytes
+            # per loop turn, each turn re-taking the GIL; when other threads in
+            # this process are busy (the vLLM client in the sweep, the trainer),
+            # every turn waits, and a 48 MB test input took longer than the 60 s
+            # limit: false timeouts on code that passes in 3 s alone. A file
+            # needs no help from this process. stdout/stderr stay pipes (read
+            # 1 MB per turn in _run_captured; a file would fall under RLIMIT_FSIZE).
+            with tempfile.TemporaryDirectory() as work_dir, \
+                    tempfile.TemporaryFile() as stdin_file:
+                stdin_file.write(stdin_data if stdin_data is not None else b"")
+                stdin_file.seek(0)
                 start = time.perf_counter()
                 try:
-                    proc = subprocess.run(
+                    proc = _run_captured(
                         self._command(tmp_path),
-                        capture_output=True,
                         # bytes in, decoded below with errors="replace": a
                         # program printing invalid UTF-8 must not crash grading.
-                        input=stdin_data if stdin_data is not None else b"",
+                        stdin_file=stdin_file,
                         timeout=timeout_s or self.config.timeout_s,
                         cwd=work_dir,              # isolate file I/O to a temp dir
                         preexec_fn=self._preexec(allow_fork),  # layer B (limits)
@@ -236,6 +330,7 @@ class SubprocessSandbox:
             execution_time_s=elapsed,
             memory_peak_mb=_child_peak_mem_mb(),
             exit_code=proc.returncode,
+            timeout_kind="cpu" if cpu_timed_out else None,
         )
 
     def _timeout_result(
@@ -259,6 +354,7 @@ class SubprocessSandbox:
             execution_time_s=elapsed,
             memory_peak_mb=_child_peak_mem_mb(),
             exit_code=None,            # killed before it produced an exit code
+            timeout_kind="wall",
         )
 
 

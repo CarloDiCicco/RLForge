@@ -41,7 +41,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from rlforge.adapters.task_loader import load_tasks  # noqa: E402
 from rlforge.models.thinking_format import QWEN, ThinkingFormat, format_for_model  # noqa: E402
 from rlforge.prompt_template import build_prompt_for_task, check_prompt_templates  # noqa: E402
-from rlforge.sandbox.base import SandboxConfig  # noqa: E402
+from rlforge.sandbox.base import SandboxConfig, standard_grading_config  # noqa: E402
 from rlforge.train.reward import VerifierReward  # noqa: E402
 
 THINK_END = QWEN.end  # Qwen only; other families go through ThinkingFormat
@@ -183,6 +183,18 @@ def main() -> None:
                     help="LoRA adapter folder of a trained run; merged into the base weights "
                          "(cached under --merged-dir) and evaluated instead of the untrained model")
     ap.add_argument("--merged-dir", default=str(Path.home() / "data/cache/merged"))
+    # Grading (2026-12-05). Before: one answer at a time; one 60 s timeout
+    # blocked everything behind it (Gemma round 1: 26 min generating, 72 min
+    # grading). Graded in parallel on any core, 1-5 of 444 verdicts changed: this
+    # CPU has 10 fast + 10 slow cores, and code on a slow core or waiting for a
+    # core crossed the 60 s limit. Then (2026-12-05): graded code pinned to the
+    # fast cores, 8 answers at a time. Since 2026-12-06 the time rule is
+    # LiveCodeBench's official one (6 s per test case; sandbox/base.py
+    # standard_grading_config). --legacy-grading = sequential, any core, 60 s per suite.
+    ap.add_argument("--grade-workers", type=int, default=8,
+                    help="answers graded in parallel (<= the 10 fast cores)")
+    ap.add_argument("--legacy-grading", action="store_true",
+                    help="sequential, any core (exactly how runs before 2026-12-05 were graded)")
     args = ap.parse_args()
     args.revision = args.revision or PINNED[args.model]
     fmt = format_for_model(args.model)
@@ -247,8 +259,18 @@ def main() -> None:
               # prompt (<1k tokens) + the full answer must fit in one sequence
               max_model_len=args.max_new_tokens + 2048)
     # allow_legacy: evaluation only (5 HumanEval+ suites cannot be split; see verify/runner.py)
-    grader = VerifierReward(tasks, SandboxConfig(backend="bwrap", timeout_s=60.0, cpu_s=60, mem_mb=8192),
-                            allow_legacy=True)
+    # Default: the standard grader (LiveCodeBench time rule, fast cores;
+    # sandbox/base.py). Legacy: the pre-2026-12-05 grader.
+    sandbox = (SandboxConfig(backend="bwrap", timeout_s=60.0, cpu_s=60, mem_mb=8192)
+               if args.legacy_grading else standard_grading_config())
+    if args.legacy_grading:
+        args.grade_workers = 1
+    from rlforge.verify.runner import GRADER_VERSION
+    meta["grading"] = {"grader_version": "g1" if args.legacy_grading else GRADER_VERSION,
+                       "sandbox": sandbox.model_dump(), "sandbox_config_id": sandbox.sandbox_config_id,
+                       "workers": args.grade_workers}
+    (out / "meta.json").write_text(json.dumps(meta, indent=2))
+    grader = VerifierReward(tasks, sandbox, allow_legacy=True)
     tok = llm.get_tokenizer()
 
     messages = [[{"role": "user", "content": built[tid][0]}] for tid in ids]
@@ -267,7 +289,7 @@ def main() -> None:
         t0 = time.time()
         outputs = llm.chat(messages, params, chat_template_kwargs={"enable_thinking": True}, use_tqdm=True)
         gen_s += time.time() - t0
-        rows = grade_round(rnd, ids, outputs, tasks, tok, grader, fmt)
+        rows = grade_round(rnd, ids, outputs, tasks, tok, grader, fmt, args.grade_workers)
         for r in rows:  # which prompt format produced this answer
             r["prompt_template_id"] = built[r["task_id"]][1]
         with open(out / "answers.jsonl", "a") as f:
@@ -282,26 +304,39 @@ def main() -> None:
     write_summary(records, gen_s, args, out)
 
 
-def grade_round(rnd, ids, outputs, tasks, tok, grader, fmt: ThinkingFormat = QWEN) -> list[dict]:
-    """Grade one round: only the text after the end of thinking counts as the answer."""
-    rows = []
-    for tid, o in zip(ids, outputs):
-        c = o.outputs[0]
-        text = c.text
-        reasoning, answer, closed = split_thinking(text, fmt)
-        rec = {"round": rnd, "task_id": tid, "difficulty": tasks[tid].metadata.get("difficulty"),
-               "completion_tokens": len(c.token_ids), "hit_token_cap": c.finish_reason == "length",
-               "closed_thinking": closed,
-               "answer_tokens": len(tok.encode(answer, add_special_tokens=False)) if closed else 0,
-               "repeated": round(repeated_share(text), 4)}
-        if closed:
-            g = grader.grade(tid, answer)
-            rec.update(passed=g["correctness"] == 1.0, failure_type=g["failure_type"])
-        else:
-            rec.update(passed=False, failure_type="no_answer")
-        rec["text"] = text
-        rows.append(rec)
-    return rows
+def grade_round(rnd, ids, outputs, tasks, tok, grader, fmt: ThinkingFormat = QWEN,
+                workers: int = 1) -> list[dict]:
+    """Grade one round: only the text after the end of thinking counts as the answer.
+
+    Answers are graded `workers` at a time; rows come back in task order either way.
+    """
+    from concurrent.futures import ThreadPoolExecutor
+
+    def one(pair):
+        return _grade_one(rnd, pair[0], pair[1], tasks, tok, grader, fmt)
+
+    with ThreadPoolExecutor(max_workers=max(1, workers)) as pool:
+        return list(pool.map(one, zip(ids, outputs)))
+
+
+def _grade_one(rnd, tid, o, tasks, tok, grader, fmt: ThinkingFormat) -> dict:
+    """Record for one answer (the body of the former sequential loop)."""
+    c = o.outputs[0]
+    text = c.text
+    reasoning, answer, closed = split_thinking(text, fmt)
+    rec = {"round": rnd, "task_id": tid, "difficulty": tasks[tid].metadata.get("difficulty"),
+           "completion_tokens": len(c.token_ids), "hit_token_cap": c.finish_reason == "length",
+           "closed_thinking": closed,
+           "answer_tokens": len(tok.encode(answer, add_special_tokens=False)) if closed else 0,
+           "repeated": round(repeated_share(text), 4)}
+    if closed:
+        g = grader.grade(tid, answer)
+        rec.update(passed=g["correctness"] == 1.0, failure_type=g["failure_type"],
+                   timeout_kind=g.get("timeout_kind"))
+    else:
+        rec.update(passed=False, failure_type="no_answer")
+    rec["text"] = text
+    return rec
 
 
 def write_summary(records: list[dict], gen_s: float, args, out: Path) -> None:
