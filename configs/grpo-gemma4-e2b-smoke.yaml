@@ -85,6 +85,10 @@ reward:
 
 sandbox_config:
   backend: bwrap
+  # Same limits as every run (60 s wall, 60 s CPU); graded code pinned to the
+  # fast cores so verdicts do not depend on load (sandbox/base.py,
+  # fast_cores_only; checked 2026-12-05: 0 of 444 differ from sequential).
   timeout_s: 60.0
   cpu_s: 60
   mem_mb: 8192
+  fast_cores_only: true

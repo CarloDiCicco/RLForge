@@ -1,0 +1,107 @@
+# FIRST GEMMA RUN (2026-12-06): vanilla GRPO on Gemma 4 E2B, the new baseline.
+# Same recipe as run 3 (Qwen, configs/grpo-vanilla-run3.yaml); only the model and
+# the data change:
+#   - algorithm: vanilla GRPO, beta 0, loss_type grpo, scale_rewards group,
+#     symmetric clip 0.2; a cut-off answer gets reward 0 and stays in the loss
+#     (mask_truncated_completions false). Same as run 3.
+#   - LoRA r32 / alpha 64 on EVERY linear layer inside the 35 text blocks (as run 3
+#     did on Qwen's blocks): attention q/k/v/o, feed-forward gate/up/down, and
+#     Gemma's two per-layer-embedding layers (per_layer_input_gate,
+#     per_layer_projection) = 275 modules. Frozen: embeddings, lm_head, the
+#     per-layer embedding table, the vision and audio towers.
+#   - 8 tasks x 8 answers per step, LR 2e-5 constant after 3 warmup steps: run 3.
+#   - sampling: Gemma's model card (temperature 1.0, top_p 0.95, top_k 64), the
+#     same in training, validation and the test eval. 32k cap (base answers end
+#     by ~15.5k: no cut-off, so a gain cannot come from stopping earlier).
+#   - data (scripts/build_gemma_splits.py, swept with this model): 1,000 tasks =
+#     800 mixed + 200 never solved (20%), fixed order, 2,2,1,2,1 never-solved per
+#     batch of 8; 27% function tasks. One pass = 125 steps.
+#   - validation: 150 older LiveCodeBench tasks (60 mixed / 50 always / 40 never,
+#     75 stdin/stdout + 75 function) x 4 answers, at step 0, every 20 steps and at
+#     the end. Monitoring only: the test is scored once, on the FINAL adapter.
+#
+# Usage (repo root, inside tmux):
+#   .venv/bin/python scripts/train_grpo.py configs/grpo-vanilla-gemma4-e2b.yaml
+
+experiment_id: grpo-vanilla-gemma4-e2b
+seed: 0
+model_id: google/gemma-4-E2B-it
+model_revision: 4adf15748de9e1a0097b6274cee9c15836c41c37
+enable_thinking: true
+
+tasks_file: data/gemma_pool.jsonl
+train_split: data/splits/gemma_train.json    # ORDERED: 8 consecutive tasks per step
+eval_split: data/splits/run3_test.json       # provenance only, never read
+prompt_templates: [stdio_instruct_v1, generic_instruct_v1]
+
+out_dir: runs/train
+
+lora:
+  r: 32
+  lora_alpha: 64
+  lora_dropout: 0.0
+  target_modules: 'model\.language_model\.layers\.\d+\.(self_attn\.(q|k|v|o)_proj|mlp\.(gate|up|down)_proj|per_layer_input_gate|per_layer_projection)'
+
+grpo:
+  temperature: 1.0
+  top_p: 0.95
+  top_k: 64
+  min_p: 0.0
+  presence_penalty: 0.0
+  max_completion_length: 32768
+  num_generations: 8
+  beta: 0.0
+  loss_type: grpo
+  scale_rewards: group
+  mask_truncated_completions: false
+  learning_rate: 2.0e-5
+  lr_scheduler_type: constant_with_warmup
+  warmup_steps: 3
+  tasks_per_update: 8
+  per_device_train_batch_size: 1  # answers per forward/backward pass: set by the speed test
+  generation_batch_size: 64     # 8 tasks x 8 answers = one step
+  gradient_checkpointing: true
+  max_memory_fraction: 0.85
+  use_vllm: true
+  vllm_gpu_memory_utilization: 0.55
+  vllm_enable_sleep_mode: true
+  vllm_importance_sampling_correction: true
+  vllm_importance_sampling_mode: token_truncate
+  use_liger_kernel: false       # Liger skips Gemma's logit soft-cap
+  logits_chunk_size: 2048
+  trim_trailing_padding: true
+  max_steps: 125                # one pass over the 1,000 training tasks
+  shuffle_dataset: false        # feed gemma_train.json in its committed order
+  logging_steps: 1
+  save_steps: 10                # full checkpoints, for resuming
+  snapshot_every_steps: 5       # LoRA-only, for the learning curve / weight analysis
+
+reward:
+  correctness_weight: 1.0
+  length_weight: 0.0
+  overlong_buffer: 0
+  max_workers: 8
+
+grader_version: g3     # refuses to start on another grader (verify/runner.py)
+
+# The standard grader (sandbox/base.py standard_grading_config; the test eval uses
+# the same): LiveCodeBench's official time rule, 6 s of clock time per test case
+# plus its overall limit (6 + 1) x tests + 5 s; cpu_s is only a runaway backstop.
+sandbox_config:
+  backend: bwrap
+  time_limit: lcb
+  timeout_s: 6.0
+  cpu_s: 3600
+  mem_mb: 8192
+  fast_cores_only: true
+
+validation:
+  split: data/splits/gemma_val.json
+  every_steps: 20
+  samples_per_task: 4
+  temperature: 1.0              # Gemma's sampling, as in training and the test eval
+  top_p: 0.95
+  top_k: 64
+  presence_penalty: 0.0
+  min_p: 0.0
+  seed: 1234
