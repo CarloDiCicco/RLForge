@@ -12,7 +12,8 @@ config (`runs/train/grpo-lcb-leetcode-run12`), so:
     commit, no start/end time — so if the YAML changed later, the run's settings
     were unrecoverable. The eval pipeline already recorded this; training did not.
 
-Layout produced (one folder per launch, never reused):
+Layout produced (one folder per launch; the only reuse is `--resume`, which
+continues a crashed run in its own folder, see train/resume.py):
 
     <out_dir>/<UTC timestamp>-<experiment_id>/
         run_config.yaml       the config file EXACTLY as launched (byte copy)
