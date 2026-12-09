@@ -55,6 +55,10 @@ PINNED = {
     # Base (pre-trained only) checkpoint of E2B-it; no chat template. Only
     # sweep_vllm.py supports it so far (--prompt-style plain or chat-from-it).
     "google/gemma-4-E2B": "433813a669639fd7eaa83155828e9000ed357d53",
+    # More base checkpoints for the base-model screen (2026-12-09).
+    "google/gemma-4-E4B": "11b8250ef59eb3ebc5dae7b21144d7b84f2c06dd",
+    "Qwen/Qwen3.5-2B-Base": "b1485b2fa6dfa1287294f269f5fb618e03d52d7c",
+    "Qwen/Qwen3.5-4B-Base": "1001bb4d826a52d1f399e183466143f4da7b741b",
 }
 # Model-card top_k for thinking mode (top_p 0.95 for both families). plain_think
 # is only used by the Gemma 4 base so far, hence Gemma's 64.

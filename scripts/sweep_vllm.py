@@ -136,11 +136,20 @@ async def main_async(args) -> None:
     print(f"[sweep] {args.model} ({fmt.name}), sampling {sampling}; resume: {len(done)} "
           f"saved {counts()}", flush=True)
 
+    # Qwen3.5 checkpoints are vision-language models; the sweep is text only, so no
+    # image/video inputs are allowed (vLLM then skips the vision encoder's memory).
+    mm = {"limit_mm_per_prompt": {"image": 0, "video": 0}} if "qwen3.5" in args.model.lower() else {}
     engine = AsyncLLM.from_engine_args(AsyncEngineArgs(
         model=args.model, revision=revision, seed=args.seed,
         gpu_memory_utilization=args.gpu_memory_utilization,
-        max_model_len=args.max_new_tokens + 2048))
+        max_model_len=args.max_new_tokens + 2048, **mm))
     tok = engine.get_tokenizer()
+    # A base checkpoint used with its own chat template (Qwen3.5-*-Base) ends its turn
+    # with <|im_end|>, but its eos is <|endoftext|> and it ships no generation config,
+    # so without this stop it would run past the end of its turn. Harmless for -it
+    # models, whose eos already covers it.
+    if args.prompt_style == "chat" and "<|im_end|>" in tok.get_vocab():
+        extra_stop_ids = extra_stop_ids + [tok.convert_tokens_to_ids("<|im_end|>")]
     grader = VerifierReward(tasks, standard_grading_config())
     pool = ThreadPoolExecutor(max_workers=args.grade_workers)  # grading beside generation
     lock = asyncio.Lock()
