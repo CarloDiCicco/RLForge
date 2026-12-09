@@ -23,6 +23,15 @@ Grading: the standard grader (sandbox/base.py standard_grading_config),
 were graded with the earlier rule (60 s of clock time per suite); quiet re-grades
 of their timeouts are in data/gemma4_e2b_sweep_regrade.jsonl and runs/.
 
+Prompt style (2026-12-09, for BASE checkpoints, which have no chat template):
+  chat          the model's own chat template, thinking on (every -it model; default)
+  chat-from-it  a base model given its -it sibling's chat template and <|think|>
+                (same prompt as the -it sweep; the base was never tuned on it)
+  plain         R1-Zero-style text prompt ending in "<think>\n" (models/thinking_format.py)
+  none          DAPO-style text prompt, no tags; the last ```python block is graded
+--limit N sweeps only the first N usable tasks of --order: a short trial to read
+the answers and choose the prompt style before the full sweep.
+
 Usage:
   .venv/bin/python scripts/sweep_vllm.py --model google/gemma-4-E2B-it \
       --pool data/gemma_pool.jsonl --order data/splits/gemma_sweep_order.json \
@@ -46,7 +55,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from thinking_length_study_vllm import DEFAULT_TOP_K, PINNED  # noqa: E402
 
 from rlforge.adapters.task_loader import load_tasks  # noqa: E402
-from rlforge.models.thinking_format import format_for_model  # noqa: E402
+from rlforge.models.thinking_format import (  # noqa: E402
+    NO_TAGS, NO_TAGS_STOP, PLAIN_THINK, PLAIN_THINK_STOP, format_for_model, no_tags_prompt,
+    plain_think_prompt)
 from rlforge.prompt_template import build_prompt_for_task  # noqa: E402
 from rlforge.sandbox.base import standard_grading_config  # noqa: E402
 from rlforge.train.reward import VerifierReward  # noqa: E402
@@ -71,8 +82,17 @@ async def main_async(args) -> None:
     from vllm.sampling_params import RequestOutputKind
     from vllm.v1.engine.async_llm import AsyncLLM
 
-    fmt = format_for_model(args.model)
+    fmt = {"plain": PLAIN_THINK, "none": NO_TAGS}.get(args.prompt_style) or format_for_model(args.model)
     revision = args.revision or PINNED[args.model]
+    # chat-from-it: the base reuses its -it sibling's template (same vocabulary, same
+    # control tokens). Gemma's -it turn ends with <turn|> (id 106), which the base's
+    # generation config does not list as a stop token, so it is added explicitly.
+    chat_template, extra_stop_ids = None, []
+    if args.prompt_style == "chat-from-it":
+        from transformers import AutoTokenizer
+        it_id = args.model + "-it"
+        chat_template = AutoTokenizer.from_pretrained(it_id, revision=PINNED[it_id]).chat_template
+        extra_stop_ids = [106]
     sampling = dict(temperature=1.0, top_p=0.95, top_k=args.top_k or DEFAULT_TOP_K[fmt.name],
                     min_p=0.0, presence_penalty=0.0, repetition_penalty=1.0)
 
@@ -98,6 +118,7 @@ async def main_async(args) -> None:
     out = Path(args.out)
     done = load_done(out)
     meta = {"model": args.model, "revision": revision, "thinking_format": fmt.name,
+            "prompt_style": args.prompt_style, "limit": args.limit,
             "sampling": sampling, "rounds": args.rounds, "max_new_tokens": args.max_new_tokens,
             "pool": args.pool, "order": args.order, "seed": args.seed,
             "grading": {"workers": args.grade_workers,
@@ -123,19 +144,30 @@ async def main_async(args) -> None:
     grader = VerifierReward(tasks, standard_grading_config())
     pool = ThreadPoolExecutor(max_workers=args.grade_workers)  # grading beside generation
     lock = asyncio.Lock()
-    queue = [(i, t) for i, t in enumerate(order) if t not in done and usable(t)]
+    queue = [(i, t) for i, t in enumerate(order) if usable(t)]
+    if args.limit:  # trial: the first N usable tasks of the order, resumable too
+        queue = queue[:args.limit]
+    queue = [(i, t) for i, t in queue if t not in done]
     stop = asyncio.Event()
     t_start = time.time()
 
     async def one_task(idx: int, tid: str) -> None:
-        msgs = [{"role": "user", "content": build_prompt_for_task(tasks[tid])[0]}]
-        prompt = tok.apply_chat_template(msgs, tokenize=False, add_generation_prompt=True,
-                                         enable_thinking=True)
+        problem = build_prompt_for_task(tasks[tid])[0]
+        if args.prompt_style == "plain":
+            prompt, stop = plain_think_prompt(problem), PLAIN_THINK_STOP
+        elif args.prompt_style == "none":
+            prompt, stop = no_tags_prompt(problem), NO_TAGS_STOP
+        else:
+            msgs = [{"role": "user", "content": problem}]
+            prompt = tok.apply_chat_template(msgs, tokenize=False, add_generation_prompt=True,
+                                             enable_thinking=True, chat_template=chat_template)
+            stop = None
         # Seed per task (its position in the fixed order): reproducible. FINAL_ONLY:
         # one result holding all answers. Special-token markers (Gemma) kept in the text.
         params = SamplingParams(n=args.rounds, max_tokens=args.max_new_tokens,
                                 seed=args.seed * 10**6 + idx,
                                 output_kind=RequestOutputKind.FINAL_ONLY,
+                                stop=stop, stop_token_ids=extra_stop_ids or None,
                                 skip_special_tokens=not fmt.special_markers, **sampling)
         final = None
         async for o in engine.generate(prompt, params, request_id=uuid.uuid4().hex):
@@ -198,7 +230,13 @@ def main() -> None:
     ap.add_argument("--grade-workers", type=int, default=8,
                     help="answers graded at once (<= the 10 fast cores)")
     ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--prompt-style", default="chat", choices=["chat", "chat-from-it", "plain", "none"],
+                    help="chat = the model's template; base checkpoints: chat-from-it or plain")
+    ap.add_argument("--limit", type=int, default=0,
+                    help="sweep only the first N usable tasks of --order (trial; 0 = all)")
     args = ap.parse_args()
+    if args.prompt_style == "chat-from-it" and args.model + "-it" not in PINNED:
+        ap.error(f"--prompt-style chat-from-it needs a pinned {args.model}-it")
     asyncio.run(main_async(args))
 
 

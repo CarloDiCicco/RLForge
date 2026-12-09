@@ -52,9 +52,13 @@ PINNED = {
     "Qwen/Qwen3.5-4B": "851bf6e806efd8d0a36b00ddf55e13ccb7b8cd0a",
     "google/gemma-4-E2B-it": "4adf15748de9e1a0097b6274cee9c15836c41c37",
     "google/gemma-4-E4B-it": "4ecc2ba63bcac23ba4a767fc87025b1450f84c9c",
+    # Base (pre-trained only) checkpoint of E2B-it; no chat template. Only
+    # sweep_vllm.py supports it so far (--prompt-style plain or chat-from-it).
+    "google/gemma-4-E2B": "433813a669639fd7eaa83155828e9000ed357d53",
 }
-# Model-card top_k for thinking mode (top_p 0.95 for both families).
-DEFAULT_TOP_K = {"qwen_think": 20, "gemma4_channel": 64}
+# Model-card top_k for thinking mode (top_p 0.95 for both families). plain_think
+# is only used by the Gemma 4 base so far, hence Gemma's 64.
+DEFAULT_TOP_K = {"qwen_think": 20, "gemma4_channel": 64, "plain_think": 64, "no_tags": 64}
 CURVE_CAPS = [2048, 4096, 6144, 8192, 12288, 16384, 24576, 32768]
 
 

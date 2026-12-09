@@ -84,6 +84,11 @@ def test_probe_scores_every_task_k_times_and_writes_records(tmp_path):
     assert metrics["pass_rate"] == 0.5
     assert metrics["tasks_solved_any"] == 0.5 and metrics["tasks_solved_all"] == 0.5
     records = [json.loads(l) for l in (tmp_path / "val_executions.jsonl").open()]
+    # The answer texts are saved too, one per scored answer, with the same keys.
+    answers = [json.loads(l) for l in (tmp_path / "val_answers.jsonl").open()]
+    assert [(a["step"], a["task_id"], a["sample"]) for a in answers] == \
+        [(r["step"], r["task_id"], r["sample"]) for r in records]
+    assert all(isinstance(a["text"], str) for a in answers)
     assert len(records) == 4
     assert {(r["task_id"], r["sample"]) for r in records} == {
         ("T/a", 0), ("T/a", 1), ("T/b", 0), ("T/b", 1)}

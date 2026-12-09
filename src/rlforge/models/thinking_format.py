@@ -47,6 +47,12 @@ class ThinkingFormat:
 
     def split(self, raw: str) -> tuple[str, str, bool]:
         """(reasoning, answer, closed). closed False = no answer was produced."""
+        if not self.end:
+            # No markers at all (NO_TAGS): the answer is the LAST ```python block,
+            # since the grader takes the first fence and the reasoning before the
+            # final program may contain draft code. No block: the whole text.
+            i = raw.rfind("```python")
+            return (raw[:i], raw[i:], True) if i >= 0 else ("", self.clean(raw), True)
         if self.end in raw:
             reasoning, answer = raw.split(self.end, 1)
             return reasoning, self.clean(answer), True
@@ -68,6 +74,50 @@ GEMMA4 = ThinkingFormat(
     name="gemma4_channel", end="<channel|>", start="<|channel>", special_markers=True,
     strip_pattern=r'<\|[a-z_"]+\|?>|<[a-z_"]+\|>|<eos>|<pad>|<bos>',
 )
+
+
+# Plain-text thinking for BASE checkpoints (2026-12-09, Gemma 4 E2B base). A base
+# model has no chat template and was never tuned on the <|channel> markers, so it
+# gets an R1-Zero-style text prompt (DeepSeek-R1, Sec. 2.2.1, adapted to code) that
+# ends with "<think>\n": the prompt opens the reasoning, exactly as Qwen's template
+# does, so the split rule is Qwen's ("</think>" closes it; none = cut off). The
+# markers are ordinary text here, not special tokens.
+PLAIN_THINK = ThinkingFormat(name="plain_think", end="</think>", start=None,
+                             special_markers=False)
+
+PLAIN_THINK_TEMPLATE = (
+    "A conversation between User and Assistant. The User gives a programming problem "
+    "and the Assistant solves it. The Assistant first thinks through the reasoning "
+    "step by step, then gives the final answer. The reasoning is enclosed in "
+    "<think> </think> tags, and the answer follows as one Markdown fenced Python "
+    "block.\nUser: {problem}\nAssistant: <think>\n"
+)
+# Stop strings for the plain template: a base model does not end its turn, it goes
+# on writing the next "User:" line of the conversation.
+PLAIN_THINK_STOP = ["\nUser:"]
+
+
+def plain_think_prompt(problem: str) -> str:
+    """The full text prompt for a base model (no chat template, no special tokens)."""
+    return PLAIN_THINK_TEMPLATE.format(problem=problem)
+
+
+# No tags at all (2026-12-09), the DAPO-style prompt for base checkpoints: think in
+# plain text, end with the program; only the program is graded. Avoids a hidden
+# format penalty when a base model never closes a tag it was not trained on.
+NO_TAGS = ThinkingFormat(name="no_tags", end="", start=None, special_markers=False)
+
+NO_TAGS_TEMPLATE = (
+    "Solve the following programming problem. Think step by step, then give the "
+    "final program as one Markdown fenced Python block at the end of your "
+    "response.\n\nProblem:\n{problem}\n\nSolution:\n"
+)
+NO_TAGS_STOP = ["\nProblem:"]  # a base model goes on to write the next problem
+
+
+def no_tags_prompt(problem: str) -> str:
+    """The full text prompt for a base model, no reasoning tags."""
+    return NO_TAGS_TEMPLATE.format(problem=problem)
 
 
 def format_for_model(model_id: str) -> ThinkingFormat:

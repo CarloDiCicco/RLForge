@@ -14,8 +14,9 @@ What it does at each probe step:
   1. samples `samples_per_task` answers per validation task from the current
      policy, in chat format, at the frozen baseline sampling settings;
   2. grades each answer with the same verifier the reward and the benchmarks use;
-  3. writes one line per answer to `val_executions.jsonl`, one summary line per
-     probe to `val_summary.jsonl`, and the summary to TensorBoard under `eval/`.
+  3. writes one line per answer to `val_executions.jsonl` (scores), the full
+     answer text to `val_answers.jsonl`, one summary line per probe to
+     `val_summary.jsonl`, and the summary to TensorBoard under `eval/`.
 
 It never touches training state: the model's train/eval mode and the torch RNG
 streams are restored afterwards, so a run with the probe draws the same training
@@ -244,6 +245,10 @@ class ValidationProbe(TrainerCallback):
         self._cfg = cfg
         self._exec_path = Path(out_dir) / "val_executions.jsonl"
         self._summary_path = Path(out_dir) / "val_summary.jsonl"
+        # Full answer texts, kept apart from the scores so val_executions.jsonl
+        # stays small and quick to load. Gemma run 1 saved only scores, and the
+        # validation collapse (loops, cut-offs) could not be read afterwards.
+        self._answers_path = Path(out_dir) / "val_answers.jsonl"
         self._last_probed_step: int | None = None
         # Set by the training script once the trainer exists, to reach its
         # TensorBoard writer. Optional: the JSONL files are the record either way.
@@ -334,6 +339,14 @@ class ValidationProbe(TrainerCallback):
                           f"{r['failure_type'] or ''}{'  CUT OFF' if r['hit_token_cap'] else ''}",
                           flush=True)
                 self._append(self._exec_path, round_records)
+                # Same keys (step, task_id, sample) as val_executions.jsonl, so the
+                # two files join line for line.
+                self._append(self._answers_path, [
+                    {"step": step, "task_id": tid, "sample": rnd,
+                     "correctness": g["correctness"], "text": text}
+                    for tid, (text, _n, _cut), g in zip(
+                        self._task_ids, samples, graded, strict=True)
+                ])
                 n_pass = sum(r["correctness"] for r in round_records)
                 n_cut = sum(r["hit_token_cap"] for r in round_records)
                 print(f"[val] step {step}: round {rnd + 1}/{k}  {n_pass:.0f}/{n_tasks} passed  "

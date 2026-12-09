@@ -43,7 +43,8 @@ from rlforge.train.run_dir import META_FILE
 
 # Per-step JSONL logs in the run folder, all with a "step" field (executions.jsonl
 # is special-cased: older rows have only "reward_call").
-_STEP_JSONL = ("vram.jsonl", "val_summary.jsonl", "val_executions.jsonl")
+_STEP_JSONL = ("vram.jsonl", "val_summary.jsonl", "val_executions.jsonl",
+               "val_answers.jsonl")
 _EXEC_LOG = "executions.jsonl"
 
 

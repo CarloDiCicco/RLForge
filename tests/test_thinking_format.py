@@ -72,3 +72,39 @@ def test_reward_needs_tokenizer_and_ids_for_special_markers():
     r = VerifierReward({}, thinking=True, thinking_format=GEMMA4, tokenizer=_FakeTok())
     with pytest.raises(ValueError):
         r(completions=["x"], task_id=["t"])  # no completion_ids
+
+
+# --- Plain-text thinking for base checkpoints (Gemma 4 E2B base, 2026-12-09) ---
+
+def test_plain_think_prompt_opens_reasoning():
+    from rlforge.models.thinking_format import PLAIN_THINK_TEMPLATE, plain_think_prompt
+    p = plain_think_prompt("Read N and print N+1.")
+    # The prompt opens the reasoning, as Qwen's template does: the completion
+    # starts inside <think>, so the split needs only the closing tag.
+    assert p.endswith("Assistant: <think>\n")
+    assert "User: Read N and print N+1.\n" in p
+    assert "{problem}" in PLAIN_THINK_TEMPLATE and "{problem}" not in p
+
+
+def test_plain_think_split():
+    from rlforge.models.thinking_format import PLAIN_THINK
+    assert not PLAIN_THINK.special_markers  # plain text: a normal decode keeps them
+    done = "plan it\n</think>\n```python\nprint(1)\n```"
+    assert PLAIN_THINK.split(done) == ("plan it\n", "\n```python\nprint(1)\n```", True)
+    # No closing tag = cut off while thinking = no answer (reward 0).
+    assert PLAIN_THINK.split("still thinking") == ("still thinking", "", False)
+
+
+def test_plain_think_stop_is_next_user_turn():
+    from rlforge.models.thinking_format import PLAIN_THINK_STOP
+    assert PLAIN_THINK_STOP == ["\nUser:"]
+
+
+def test_no_tags_grades_last_python_block():
+    from rlforge.models.thinking_format import NO_TAGS, no_tags_prompt
+    raw = "draft:\n```python\nprint(0)\n```\nbetter:\n```python\nprint(1)\n```\n"
+    reasoning, answer, closed = NO_TAGS.split(raw)
+    assert closed and answer == "```python\nprint(1)\n```\n" and "print(0)" in reasoning
+    # No python block: the whole text goes to the grader (which then fails it).
+    assert NO_TAGS.split("no code here") == ("", "no code here", True)
+    assert no_tags_prompt("P").endswith("Problem:\nP\n\nSolution:\n")
