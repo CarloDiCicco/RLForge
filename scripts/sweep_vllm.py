@@ -82,7 +82,11 @@ async def main_async(args) -> None:
     from vllm.sampling_params import RequestOutputKind
     from vllm.v1.engine.async_llm import AsyncLLM
 
-    fmt = {"plain": PLAIN_THINK, "none": NO_TAGS}.get(args.prompt_style) or format_for_model(args.model)
+    # chat-nothink: the model's own template with thinking OFF (the prompt already
+    # holds an empty <think></think>), so the output is the answer alone and is
+    # graded like plain text (last ```python block). Official default of Qwen3.5-2B.
+    fmt = ({"plain": PLAIN_THINK, "none": NO_TAGS, "chat-nothink": NO_TAGS}.get(args.prompt_style)
+           or format_for_model(args.model))
     revision = args.revision or PINNED[args.model]
     # chat-from-it: the base reuses its -it sibling's template (same vocabulary, same
     # control tokens). Gemma's -it turn ends with <turn|> (id 106), which the base's
@@ -148,7 +152,7 @@ async def main_async(args) -> None:
     # with <|im_end|>, but its eos is <|endoftext|> and it ships no generation config,
     # so without this stop it would run past the end of its turn. Harmless for -it
     # models, whose eos already covers it.
-    if args.prompt_style == "chat" and "<|im_end|>" in tok.get_vocab():
+    if args.prompt_style in ("chat", "chat-nothink") and "<|im_end|>" in tok.get_vocab():
         extra_stop_ids = extra_stop_ids + [tok.convert_tokens_to_ids("<|im_end|>")]
     grader = VerifierReward(tasks, standard_grading_config())
     pool = ThreadPoolExecutor(max_workers=args.grade_workers)  # grading beside generation
@@ -169,7 +173,15 @@ async def main_async(args) -> None:
         else:
             msgs = [{"role": "user", "content": problem}]
             prompt = tok.apply_chat_template(msgs, tokenize=False, add_generation_prompt=True,
-                                             enable_thinking=True, chat_template=chat_template)
+                                             enable_thinking=args.prompt_style != "chat-nothink",
+                                             chat_template=chat_template)
+            # Some templates (MiniCPM5) write the BOS token into the text, and vLLM's
+            # tokenizer adds BOS again for a text prompt: drop the written one so the
+            # model sees exactly one, as in training. (Qwen has no BOS; Gemma's
+            # tokenizer does not add a second one.)
+            if tok.bos_token and prompt.startswith(tok.bos_token) and \
+                    tok(tok.bos_token)["input_ids"][:2] == [tok.bos_token_id] * 2:
+                prompt = prompt[len(tok.bos_token):]
             stop = None
         # Seed per task (its position in the fixed order): reproducible. FINAL_ONLY:
         # one result holding all answers. Special-token markers (Gemma) kept in the text.
@@ -239,7 +251,7 @@ def main() -> None:
     ap.add_argument("--grade-workers", type=int, default=8,
                     help="answers graded at once (<= the 10 fast cores)")
     ap.add_argument("--seed", type=int, default=0)
-    ap.add_argument("--prompt-style", default="chat", choices=["chat", "chat-from-it", "plain", "none"],
+    ap.add_argument("--prompt-style", default="chat", choices=["chat", "chat-nothink", "chat-from-it", "plain", "none"],
                     help="chat = the model's template; base checkpoints: chat-from-it or plain")
     ap.add_argument("--limit", type=int, default=0,
                     help="sweep only the first N usable tasks of --order (trial; 0 = all)")

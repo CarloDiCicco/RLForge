@@ -54,6 +54,7 @@ from rlforge.adapters.task_loader import load_tasks  # noqa: E402
 from rlforge.models.thinking_format import format_for_model  # noqa: E402
 from rlforge.prompt_template import build_prompt_for_task, check_prompt_templates  # noqa: E402
 from rlforge.train.grpo_config import GRPOExperimentConfig, load_grpo_config  # noqa: E402
+from rlforge.train.lora_coverage import check_lora_coverage, lora_coverage  # noqa: E402
 from rlforge.train.reward import VerifierReward  # noqa: E402
 from rlforge.train.run_dir import create_run_dir, finish_run, write_run_provenance  # noqa: E402
 from rlforge.train.resume import prepare_resume  # noqa: E402
@@ -398,6 +399,13 @@ def _train(cfg, run_dir: Path, resume_from: str | None = None, resume_step: int 
         # (completions/clipped_ratio), so with "<eos>" every answer would count
         # as cut off. Qwen's tokenizer already uses its end-of-turn token.
         tokenizer.eos_token = "<turn|>"
+    elif "minicpm" in cfg.model_id.lower():
+        # Same issue for MiniCPM5: its tokenizer says eos = "</s>" (id 1, also the
+        # pad token), but the chat template ends a turn with "<|im_end|>" (id
+        # 130073), and vLLM stops on it (generation_config eos [1, 130073]). The
+        # official MiniCPM TRL guide also ends turns with "<|im_end|>". Without
+        # this, every answer would count as cut off (completions/clipped_ratio).
+        tokenizer.eos_token = "<|im_end|>"
         if cfg.grpo.use_liger_kernel:
             raise ValueError("Gemma 4 applies a final logit soft-cap (tanh, 30) that the Liger "
                              "GRPO loss skips: set grpo.use_liger_kernel false (the sliced "
@@ -593,6 +601,18 @@ def _train(cfg, run_dir: Path, resume_from: str | None = None, resume_step: int 
     total = sum(p.numel() for p in trainer.model.parameters())
     print(f"[train_grpo] trainable {trainable/1e6:.1f}M / {total/1e9:.2f}B "
           f"({100*trainable/total:.3f}%)")
+    # Which layers got LoRA, by name: a target_modules pattern that misses a layer
+    # type does not fail in PEFT, it silently trains less of the network. Stop
+    # here if a linear layer inside a decoder block has no LoRA, or if anything
+    # besides the LoRA matrices is trainable. Report saved in the run folder.
+    coverage = lora_coverage(trainer.model)
+    (run_dir / "lora_coverage.json").write_text(json.dumps(coverage, indent=2))
+    print(f"[train_grpo] LoRA on {coverage['lora_layers']} layers in "
+          f"{coverage['decoder_blocks_with_lora']} decoder blocks: "
+          f"{coverage['lora_layers_per_type']}; plain linear layers left: "
+          f"{coverage['plain_linear_layers'][:6]}"
+          f"{' ...' if len(coverage['plain_linear_layers']) > 6 else ''}")
+    check_lora_coverage(coverage)
     print(f"[train_grpo] reference model loaded: {trainer.ref_model is not None} "
           f"(beta={cfg.grpo.beta})")
 

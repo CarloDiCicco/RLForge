@@ -27,7 +27,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from rlforge.models.thinking_format import GEMMA4, NO_TAGS, QWEN  # noqa: E402
 
 # How each style's answers were split for grading (same rule as the sweep).
-FMT = {"chat": QWEN, "none": NO_TAGS}
+FMT = {"chat": QWEN, "none": NO_TAGS, "nothink": NO_TAGS}  # by config-name suffix
 
 
 def load(path: Path) -> dict[str, dict]:

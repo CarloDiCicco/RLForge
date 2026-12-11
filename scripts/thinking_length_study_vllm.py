@@ -59,6 +59,14 @@ PINNED = {
     "google/gemma-4-E4B": "11b8250ef59eb3ebc5dae7b21144d7b84f2c06dd",
     "Qwen/Qwen3.5-2B-Base": "b1485b2fa6dfa1287294f269f5fb618e03d52d7c",
     "Qwen/Qwen3.5-4B-Base": "1001bb4d826a52d1f399e183466143f4da7b741b",
+    # Second screen: MiniCPM5 2B pre-training-only and mid-training (before SFT)
+    # checkpoints, and two fully open bases (OLMo 3 7B, SmolLM3 3B).
+    "openbmb/MiniCPM5-2B-Base": "e09861095569642c3cf632d80e3200ee1d30b547",
+    "openbmb/MiniCPM5-2B-Midtrain": "cceb0a157ba55ad5feb380dab1ce1909a76abf68",
+    # SFT checkpoint (before the vendor's RL): the classic RL starting point.
+    "openbmb/MiniCPM5-2B-SFT": "9db063584f59cda95a5bef6bb7a4b4eda1ebd33e",
+    "allenai/Olmo-3-1025-7B": "a81bae42db3975be1671e27b9c9a56da1a9f980f",
+    "HuggingFaceTB/SmolLM3-3B-Base": "d78a42f79198603e614095753484a04c10c2b940",
 }
 # Model-card top_k for thinking mode (top_p 0.95 for both families). plain_think
 # is only used by the Gemma 4 base so far, hence Gemma's 64.

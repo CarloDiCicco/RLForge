@@ -127,5 +127,9 @@ def format_for_model(model_id: str) -> ThinkingFormat:
         return GEMMA4
     if "qwen" in m:
         return QWEN
+    # MiniCPM5's template uses the same <think> ... </think> convention as Qwen
+    # (the prompt opens <think>, the model closes it), so it splits the same way.
+    if "minicpm" in m:
+        return QWEN
     raise ValueError(f"no thinking format known for model {model_id!r}; add one in "
                      "models/thinking_format.py")
