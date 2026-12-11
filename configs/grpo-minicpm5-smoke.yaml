@@ -1,0 +1,111 @@
+# SMOKE run for MiniCPM5-2B-Midtrain (2026-12-11): the base model chosen from the
+# 2026-12-09/11 screen (thinking chat template: pass 0.705, 46% mixed, 7.7% cut
+# off at 32k, median answer 2.6k tokens). Checks the pipeline on the new model
+# family and measures the real time per step, to size the real run.
+# Same recipe as the first Gemma run (configs/grpo-vanilla-gemma4-e2b.yaml);
+# changed:
+#   - model: openbmb/MiniCPM5-2B-Midtrain, pinned (the screen's revision). A
+#     standard LlamaForCausalLM (model card; checkpoint = 42 blocks of
+#     q/k/v/o + gate/up/down, no biases, no extra norms or scaling, untied
+#     lm_head), chat template with <think> (the prompt opens it, as Qwen).
+#   - LoRA r32/alpha64 on all 7 linear layers of all 42 blocks = 294 layers,
+#     50.2M parameters (the official MiniCPM TRL guide targets the same 7 types).
+#     Frozen: embeddings, lm_head, norms. train_grpo.py stops if a linear layer
+#     inside a block has no LoRA (lora_coverage.json in the run folder).
+#   - sampling: the model card's temperature 1.0, top_p 0.95, min_p 0, no top-k
+#     (top_k 0 = off), as in the screen.
+#   - end of turn: <|im_end|> (train_grpo.py sets it; the tokenizer says </s>).
+#   - data: 40 tasks = 5 steps of 8, mixed and never cut off in the screen
+#     (scripts/build_minicpm_smoke_splits.py), so step times match the real run.
+#   - validation: 16 older LiveCodeBench tasks (8 stdin/stdout + 8 function) x 2
+#     answers at step 0 and step 5: only checks that the probe works.
+#   - saving: LoRA snapshot every 2 steps, one full checkpoint at step 4.
+#
+# Usage (repo root, inside tmux):
+#   .venv/bin/python scripts/train_grpo.py configs/grpo-minicpm5-smoke.yaml
+
+experiment_id: grpo-minicpm5-smoke
+seed: 0
+model_id: openbmb/MiniCPM5-2B-Midtrain
+model_revision: cceb0a157ba55ad5feb380dab1ce1909a76abf68
+enable_thinking: true
+
+tasks_file: data/gemma_pool.jsonl
+train_split: data/splits/minicpm_smoke_train.json   # ORDERED: 8 consecutive tasks per step
+eval_split: data/splits/run3_test.json              # provenance only, never read
+prompt_templates: [stdio_instruct_v1, generic_instruct_v1]
+
+out_dir: runs/train
+
+lora:
+  r: 32
+  lora_alpha: 64
+  lora_dropout: 0.0
+  # Llama names: model.layers.<i>.self_attn.{q,k,v,o}_proj, model.layers.<i>.mlp.{gate,up,down}_proj
+  target_modules: 'model\.layers\.\d+\.(self_attn\.(q|k|v|o)_proj|mlp\.(gate|up|down)_proj)'
+
+grpo:
+  # sampling: MiniCPM5 model card (top_k 0 = no top-k filter)
+  temperature: 1.0
+  top_p: 0.95
+  top_k: 0
+  min_p: 0.0
+  presence_penalty: 0.0
+  max_completion_length: 32768
+  num_generations: 8
+  # objective: vanilla GRPO, no KL (as the Gemma run)
+  beta: 0.0
+  loss_type: grpo
+  scale_rewards: group
+  mask_truncated_completions: false
+  # optimization
+  learning_rate: 2.0e-5
+  lr_scheduler_type: constant_with_warmup
+  warmup_steps: 3
+  tasks_per_update: 8
+  per_device_train_batch_size: 1
+  generation_batch_size: 64     # 8 tasks x 8 answers = one step
+  gradient_checkpointing: true
+  max_memory_fraction: 0.85
+  # generation engine
+  use_vllm: true
+  vllm_gpu_memory_utilization: 0.55
+  vllm_enable_sleep_mode: true
+  vllm_importance_sampling_correction: true
+  vllm_importance_sampling_mode: token_truncate
+  use_liger_kernel: false       # same log-prob path as the Gemma run (sliced, below)
+  logits_chunk_size: 2048
+  trim_trailing_padding: true
+  max_steps: 5                  # SMOKE
+  shuffle_dataset: false        # feed the split in its committed order
+  logging_steps: 1
+  save_steps: 4                 # one full checkpoint (tests resuming on this model)
+  snapshot_every_steps: 2       # LoRA-only
+
+reward:
+  correctness_weight: 1.0
+  length_weight: 0.0
+  overlong_buffer: 0
+  max_workers: 8
+
+grader_version: g3     # refuses to start on another grader (verify/runner.py)
+
+# The standard grader, as the Gemma run and the test eval.
+sandbox_config:
+  backend: bwrap
+  time_limit: lcb
+  timeout_s: 6.0
+  cpu_s: 3600
+  mem_mb: 8192
+  fast_cores_only: true
+
+validation:
+  split: data/splits/minicpm_smoke_val.json
+  every_steps: 5
+  samples_per_task: 2
+  temperature: 1.0              # MiniCPM sampling, as in training
+  top_p: 0.95
+  top_k: 0
+  presence_penalty: 0.0
+  min_p: 0.0
+  seed: 1234
