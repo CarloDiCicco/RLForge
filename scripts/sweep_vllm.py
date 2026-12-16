@@ -163,6 +163,7 @@ async def main_async(args) -> None:
     queue = [(i, t) for i, t in queue if t not in done]
     stop = asyncio.Event()
     t_start = time.time()
+    n_resumed = len(done)  # tasks saved before this session: not part of its rate
 
     async def one_task(idx: int, tid: str) -> None:
         problem = build_prompt_for_task(tasks[tid])[0]
@@ -215,7 +216,7 @@ async def main_async(args) -> None:
                 f.write(json.dumps(rec) + "\n")
             done[tid] = rec["n_passed"]
             c = counts()
-            rate = len(done) / max(1e-9, (time.time() - t_start) / 3600)
+            rate = (len(done) - n_resumed) / max(1e-9, (time.time() - t_start) / 3600)
             print(f"[sweep] {tid} {rec['n_passed']}/{args.rounds} | saved {len(done)} "
                   f"({rate:.0f}/h this session) | {c}", flush=True)
             if args.target and c.get("mixed", 0) >= args.target:

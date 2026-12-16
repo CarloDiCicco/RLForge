@@ -1,0 +1,107 @@
+# Vanilla GRPO baseline on MiniCPM5-2B-Midtrain (thinking), the paper's baseline
+# run (planned start 2026-12-16). Same recipe and code as the smoke run
+# (configs/grpo-minicpm5-smoke.yaml, 2026-12-11: 5 steps, OK, 33-52 min/step).
+# Changed from the smoke, nothing else:
+#   - data: 1,000 tasks from the MiniCPM pool sweep (4 answers/task, training
+#     sampling), mixed (1-3 of 4 passed) and never cut off; no test or weak-test
+#     tasks. ORDERED: 125 steps of 8 = 3 function + 5 stdin/stdout each (37.5%
+#     function, test 38%). scripts/build_minicpm_run_splits.py
+#   - validation: 100 held-out sweep tasks x 2 answers, at step 0, every 20
+#     steps and at the end (8 probes, ~1.2-1.5 h each): 50 mixed, 25 always
+#     solved, 25 never solved; 38% function (groups:
+#     data/splits/minicpm_run_val_groups.json). Revised 2026-12-16 after a first
+#     launch: 150 x 4 with a cut-answer group took ~5 h per probe. Cut-offs are
+#     tracked on the training answers (64 per step) instead.
+#   - length: 125 steps = one pass over the 1,000 tasks (~3.6 days + ~10-12 h probes).
+#   - saving: LoRA snapshot every 5 steps (learning curve / weight analysis) and
+#     a full checkpoint (adapter + optimizer + scheduler + RNG state, ~585 MB)
+#     every 5 steps, so a crash loses at most ~3.5 h; 25 checkpoints ~15 GB.
+#
+# Usage (repo root, inside tmux):
+#   .venv/bin/python scripts/train_grpo.py configs/grpo-vanilla-minicpm5.yaml
+
+experiment_id: grpo-vanilla-minicpm5
+seed: 0
+model_id: openbmb/MiniCPM5-2B-Midtrain
+model_revision: cceb0a157ba55ad5feb380dab1ce1909a76abf68
+enable_thinking: true
+
+tasks_file: data/gemma_pool.jsonl
+train_split: data/splits/minicpm_run_train.json     # ORDERED: 8 consecutive tasks per step
+eval_split: data/splits/run3_test.json              # provenance only, never read
+prompt_templates: [stdio_instruct_v1, generic_instruct_v1]
+
+out_dir: runs/train
+
+lora:
+  r: 32
+  lora_alpha: 64
+  lora_dropout: 0.0
+  # Llama names: model.layers.<i>.self_attn.{q,k,v,o}_proj, model.layers.<i>.mlp.{gate,up,down}_proj
+  target_modules: 'model\.layers\.\d+\.(self_attn\.(q|k|v|o)_proj|mlp\.(gate|up|down)_proj)'
+
+grpo:
+  # sampling: MiniCPM5 model card (top_k 0 = no top-k filter)
+  temperature: 1.0
+  top_p: 0.95
+  top_k: 0
+  min_p: 0.0
+  presence_penalty: 0.0
+  max_completion_length: 32768
+  num_generations: 8
+  # objective: vanilla GRPO, no KL (as the Gemma run)
+  beta: 0.0
+  loss_type: grpo
+  scale_rewards: group
+  mask_truncated_completions: false
+  # optimization
+  learning_rate: 2.0e-5
+  lr_scheduler_type: constant_with_warmup
+  warmup_steps: 3
+  tasks_per_update: 8
+  per_device_train_batch_size: 1
+  generation_batch_size: 64     # 8 tasks x 8 answers = one step
+  gradient_checkpointing: true
+  max_memory_fraction: 0.85
+  # generation engine
+  use_vllm: true
+  vllm_gpu_memory_utilization: 0.55
+  vllm_enable_sleep_mode: true
+  vllm_importance_sampling_correction: true
+  vllm_importance_sampling_mode: token_truncate
+  use_liger_kernel: false       # same log-prob path as the Gemma run (sliced, below)
+  logits_chunk_size: 2048
+  trim_trailing_padding: true
+  max_steps: 125                # one pass over the 1,000 training tasks
+  shuffle_dataset: false        # feed the split in its committed order
+  logging_steps: 1
+  save_steps: 5                 # full checkpoints (incl. optimizer state), for resuming
+  snapshot_every_steps: 5       # LoRA-only, for the learning curve / weight analysis
+
+reward:
+  correctness_weight: 1.0
+  length_weight: 0.0
+  overlong_buffer: 0
+  max_workers: 8
+
+grader_version: g3     # refuses to start on another grader (verify/runner.py)
+
+# The standard grader, as the Gemma run and the test eval.
+sandbox_config:
+  backend: bwrap
+  time_limit: lcb
+  timeout_s: 6.0
+  cpu_s: 3600
+  mem_mb: 8192
+  fast_cores_only: true
+
+validation:
+  split: data/splits/minicpm_run_val.json
+  every_steps: 20
+  samples_per_task: 2
+  temperature: 1.0              # MiniCPM sampling, as in training
+  top_p: 0.95
+  top_k: 0
+  presence_penalty: 0.0
+  min_p: 0.0
+  seed: 1234
