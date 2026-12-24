@@ -1,0 +1,107 @@
+# Ablation of the vanilla GRPO baseline (configs/grpo-vanilla-minicpm5.yaml, MiniCPM
+# run 1): the "fixed denominator" of Dr. GRPO (arXiv 2503.20783). Prepared 2026-12-23.
+#
+# THE ONE CHANGE: loss_type grpo -> dr_grpo.
+#   grpo:    each answer's token losses are summed and divided by THAT answer's length.
+#            A long answer gets a weaker push per token, so a long wrong (or cut) answer
+#            is punished less per token than a short wrong one.
+#   dr_grpo: the sum is divided by one constant for the whole run, max_completion_length
+#            (32,768), so every token has the same weight whatever the answer's length.
+#
+# Only this half of Dr. GRPO is used. The paper also drops the division by the group's
+# reward std; here scale_rewards stays "group", as in run 1, so that one thing changes.
+# In the paper call it "GRPO with a fixed denominator", not "Dr. GRPO".
+#
+# Identical to run 1: model, seed, task order, sampling, LoRA, learning rate, reward,
+# grader, validation tasks and sampling.
+# max_steps is 100 instead of 125 because run 1 was stopped at step 100. It does not
+# change training: the learning rate is constant after warmup and the order is fixed.
+#
+# Usage (repo root, inside tmux, GPU free):
+#   .venv/bin/python scripts/train_grpo.py configs/grpo-fixed-denominator-minicpm5.yaml
+
+experiment_id: grpo-fixed-denominator-minicpm5
+seed: 0
+model_id: openbmb/MiniCPM5-2B-Midtrain
+model_revision: cceb0a157ba55ad5feb380dab1ce1909a76abf68
+enable_thinking: true
+
+tasks_file: data/gemma_pool.jsonl
+train_split: data/splits/minicpm_run_train.json     # ORDERED: 8 consecutive tasks per step
+eval_split: data/splits/run3_test.json              # provenance only, never read
+prompt_templates: [stdio_instruct_v1, generic_instruct_v1]
+
+out_dir: runs/train
+
+lora:
+  r: 32
+  lora_alpha: 64
+  lora_dropout: 0.0
+  # Llama names: model.layers.<i>.self_attn.{q,k,v,o}_proj, model.layers.<i>.mlp.{gate,up,down}_proj
+  target_modules: 'model\.layers\.\d+\.(self_attn\.(q|k|v|o)_proj|mlp\.(gate|up|down)_proj)'
+
+grpo:
+  # sampling: MiniCPM5 model card (top_k 0 = no top-k filter)
+  temperature: 1.0
+  top_p: 0.95
+  top_k: 0
+  min_p: 0.0
+  presence_penalty: 0.0
+  max_completion_length: 32768
+  num_generations: 8
+  # objective: GRPO with a fixed denominator, no KL
+  beta: 0.0
+  loss_type: dr_grpo            # the ablation; run 1: grpo
+  scale_rewards: group
+  mask_truncated_completions: false
+  # optimization
+  learning_rate: 2.0e-5
+  lr_scheduler_type: constant_with_warmup
+  warmup_steps: 3
+  tasks_per_update: 8
+  per_device_train_batch_size: 1
+  generation_batch_size: 64     # 8 tasks x 8 answers = one step
+  gradient_checkpointing: true
+  max_memory_fraction: 0.85
+  # generation engine
+  use_vllm: true
+  vllm_gpu_memory_utilization: 0.55
+  vllm_enable_sleep_mode: true
+  vllm_importance_sampling_correction: true
+  vllm_importance_sampling_mode: token_truncate
+  use_liger_kernel: false       # same log-prob path as the Gemma run (sliced, below)
+  logits_chunk_size: 2048
+  trim_trailing_padding: true
+  max_steps: 100                # run 1 was stopped at step 100 (first 800 tasks)
+  shuffle_dataset: false        # feed the split in its committed order
+  logging_steps: 1
+  save_steps: 5                 # full checkpoints (incl. optimizer state), for resuming
+  snapshot_every_steps: 5       # LoRA-only, for the learning curve / weight analysis
+
+reward:
+  correctness_weight: 1.0
+  length_weight: 0.0
+  overlong_buffer: 0
+  max_workers: 8
+
+grader_version: g3     # refuses to start on another grader (verify/runner.py)
+
+# The standard grader, as the Gemma run and the test eval.
+sandbox_config:
+  backend: bwrap
+  time_limit: lcb
+  timeout_s: 6.0
+  cpu_s: 3600
+  mem_mb: 8192
+  fast_cores_only: true
+
+validation:
+  split: data/splits/minicpm_run_val.json
+  every_steps: 20
+  samples_per_task: 2
+  temperature: 1.0              # MiniCPM sampling, as in training
+  top_p: 0.95
+  top_k: 0
+  presence_penalty: 0.0
+  min_p: 0.0
+  seed: 1234

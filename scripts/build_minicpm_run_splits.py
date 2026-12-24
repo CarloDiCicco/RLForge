@@ -14,7 +14,9 @@ tasks made one probe ~5 h. Cut-offs are tracked on the training answers instead.
   - 50 mixed (1-3 of 4 passed, no answer cut): where learning shows. Picked
     the same way as train, so it mirrors the training data.
   - 25 always solved (4/4): catches the model getting worse.
-  - 25 never solved (0/4, at least one answer finished): catches new skills.
+  - 25 never solved (0/4, no answer cut): catches new skills.
+  No validation task had a cut answer in the sweep (user, 2026-12-16), so a
+  probe is short and only measures correctness.
   38 of 100 function overall (19 + 9 + 10), and within each format in
   proportion to source x number of passes (1/2/3 of 4).
 
@@ -72,7 +74,7 @@ def group_of(r: dict) -> str | None:
         return "mixed_cut" if any(cut) else "mixed"
     if k == n:
         return "always"
-    return "never" if not all(cut) else None
+    return "never" if not any(cut) else None  # no cut answer at all (user, 2026-12-16)
 
 
 def stratified(rows: list[dict], n: int, rng: random.Random, source: dict) -> list[dict]:

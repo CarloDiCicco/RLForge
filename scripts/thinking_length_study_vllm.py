@@ -211,6 +211,18 @@ def main() -> None:
                     help="answers graded in parallel (<= the 10 fast cores)")
     ap.add_argument("--legacy-grading", action="store_true",
                     help="sequential, any core (exactly how runs before 2026-12-05 were graded)")
+    # Resume (2026-12-21). Answers are saved one by one as they finish, so an
+    # interrupted eval loses only the answers still being generated. Rerun with
+    # the SAME arguments plus --resume-dir <the eval folder>: answers already in
+    # its answers.jsonl are skipped, the rest are generated with the seeds they
+    # would have had (seed + 1000 * round + task index), and appended there.
+    # Answers generating at once. vLLM's default on this GPU is 1024; with every
+    # round in one queue that would start ~1,300 answers whose KV cache cannot fit
+    # (2.4M tokens at 0.85 memory), so long answers would be paused and recomputed.
+    # 256 = what the sweep ran (64 tasks x 4), which held ~350 tokens/s.
+    ap.add_argument("--max-num-seqs", type=int, default=256)
+    ap.add_argument("--resume-dir", default="",
+                    help="existing eval folder to continue (same arguments required)")
     args = ap.parse_args()
     args.revision = args.revision or PINNED[args.model]
     fmt = format_for_model(args.model)
@@ -239,8 +251,12 @@ def main() -> None:
     print(f"[length-study-vllm] prompt templates: {template_counts}", flush=True)
 
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-    out = Path("runs/eval") / f"{stamp}-thinking-length-study-vllm{('-' + args.tag) if args.tag else ''}"
-    out.mkdir(parents=True, exist_ok=False)
+    if args.resume_dir:
+        out = Path(args.resume_dir)
+        old_meta = json.loads((out / "meta.json").read_text())
+    else:
+        out = Path("runs/eval") / f"{stamp}-thinking-length-study-vllm{('-' + args.tag) if args.tag else ''}"
+        out.mkdir(parents=True, exist_ok=False)
     import torch
     import vllm
     git = subprocess.run(["git", "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
@@ -253,6 +269,22 @@ def main() -> None:
             "vllm": vllm.__version__, "torch": torch.__version__, "n_tasks": len(ids),
             "git_commit": git, "git_dirty": dirty, "started_at": stamp,
             "prompt_templates": {"declared": declared, "counts": template_counts}}
+    if args.resume_dir:
+        # Everything that decides WHAT is generated and how it is graded must match
+        # the interrupted eval; otherwise its answers and the new ones would mix two
+        # experiments. Only bookkeeping (tag, resume_dir) may differ.
+        same = ["tasks_file", "split", "rounds", "max_new_tokens", "seed", "model", "revision",
+                "top_k", "temperature", "presence_penalty", "limit", "prompt_templates",
+                "adapter", "legacy_grading"]
+        diff = {k: (old_meta["args"].get(k), getattr(args, k)) for k in same
+                if old_meta["args"].get(k) != getattr(args, k)}
+        if diff or old_meta["sampling"] != sampling or old_meta["n_tasks"] != len(ids):
+            sys.exit(f"--resume-dir: settings differ from the original eval: {diff}")
+        # Keep the original record; add this session to it.
+        old_meta.setdefault("sessions", []).append(
+            {"started_at": stamp, "mode": "stream", "git_commit": git, "git_dirty": dirty,
+             "vllm": vllm.__version__, "torch": torch.__version__})
+        meta = old_meta
     (out / "meta.json").write_text(json.dumps(meta, indent=2))
     print(f"[length-study-vllm] {len(ids)} tasks x {args.rounds} rounds, cap {args.max_new_tokens}, -> {out}",
           flush=True)
@@ -273,7 +305,7 @@ def main() -> None:
     llm = LLM(model, revision=revision, seed=args.seed,
               gpu_memory_utilization=args.gpu_memory_utilization,
               # prompt (<1k tokens) + the full answer must fit in one sequence
-              max_model_len=args.max_new_tokens + 2048)
+              max_model_len=args.max_new_tokens + 2048, max_num_seqs=args.max_num_seqs)
     # allow_legacy: evaluation only (5 HumanEval+ suites cannot be split; see verify/runner.py)
     # Default: the standard grader (LiveCodeBench time rule, fast cores;
     # sandbox/base.py). Legacy: the pre-2026-12-05 grader.
@@ -289,35 +321,110 @@ def main() -> None:
     grader = VerifierReward(tasks, sandbox, allow_legacy=True)
     tok = llm.get_tokenizer()
 
-    messages = [[{"role": "user", "content": built[tid][0]}] for tid in ids]
-    records = []
-    gen_s = 0.0
-    # One vLLM call per round, saved right after it: a crash loses at most the
-    # round in progress. (One call for all rounds would be slightly faster, but
-    # would lose everything on a crash.)
+    if args.resume_dir and old_meta.get("grading") not in (None, meta["grading"]):
+        sys.exit("--resume-dir: grading settings differ from the original eval")
+
+    # All answers of all rounds go into ONE engine queue (2026-12-21). Before, the
+    # eval ran one round at a time and waited for that round's longest answer
+    # before starting the next, so at the end of each round only a few long
+    # answers were running. With one queue, a freed slot goes straight to the next
+    # answer, of any round. Each answer is graded and saved the moment it finishes,
+    # so a crash loses only the answers still being generated (see --resume-dir).
+    # What is unchanged: prompt path (enqueue_chat = the first half of llm.chat:
+    # same chat template, enable_thinking), sampling, the per-answer seed
+    # (seed + 1000 * round + task index), the record format and the summary.
+    # Seeded sampling gives the same distribution of answers; texts need not be
+    # bit-identical to a round-by-round run (batch composition changes numerics).
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    from tqdm import tqdm
+
+    answers_path = out / "answers.jsonl"
+    records, done = [], set()
+    if answers_path.exists():  # resume: keep what is saved; a cut last line is dropped
+        for line in answers_path.read_text().splitlines():
+            try:
+                r = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            records.append(r)
+            done.add((r["round"], r["task_id"]))
+        # rewrite without a possibly cut last line, so the file stays valid JSONL
+        answers_path.write_text("".join(json.dumps(r) + "\n" for r in records))
+    n_prior = len(records)
+    pending = [(rnd, i, tid) for rnd in range(args.rounds) for i, tid in enumerate(ids)
+               if (rnd, tid) not in done]
+    print(f"[length-study-vllm] {n_prior} answers already saved, {len(pending)} to generate",
+          flush=True)
+
+    # Markers that are special tokens (Gemma 4) are deleted by vLLM's default
+    # decode; keep them in the text so the split can find them.
+    params = [SamplingParams(max_tokens=args.max_new_tokens, seed=args.seed + 1000 * rnd + i,
+                             skip_special_tokens=not fmt.special_markers, **sampling)
+              for rnd, i, _ in pending]
+    messages = [[{"role": "user", "content": built[tid][0]}] for _, _, tid in pending]
+    t0 = time.time()
+    request_ids = llm.enqueue_chat(messages, params, chat_template_kwargs={"enable_thinking": True},
+                                   use_tqdm=False) if pending else []
+    # enqueue_chat returns vLLM's INTERNAL ids ("<n>-<8 random chars>"), while
+    # finished outputs carry the external id "<n>" (vllm/v1/engine/input_processor.py
+    # assign_request_id, output_processor.py). Key the map by the external id.
+    which = {rid.rsplit("-", 1)[0]: (rnd, tid) for rid, (rnd, _, tid) in zip(request_ids, pending)}
+    assert len(which) == len(pending), "vLLM returned duplicate request ids"
+
+    lock = threading.Lock()
+    new_records = []
+    pbar = tqdm(total=len(pending), desc="answers saved", dynamic_ncols=True)
+    f = open(answers_path, "a")
+
+    def grade_and_save(rnd: int, tid: str, o) -> None:
+        # Guard on the id -> task map: the prompt vLLM actually ran must contain
+        # this task's prompt text. A wrong map would grade answers against the
+        # wrong tests, so stop rather than save anything doubtful.
+        if getattr(o, "prompt_token_ids", None):
+            ran = tok.decode(o.prompt_token_ids)
+            if built[tid][0].strip()[:200] not in ran:
+                raise RuntimeError(f"answer {o.request_id} does not belong to {tid} (round {rnd})")
+        rec = _grade_one(rnd, tid, o, tasks, tok, grader, fmt)
+        rec["prompt_template_id"] = built[tid][1]  # which prompt format produced it
+        with lock:
+            f.write(json.dumps(rec) + "\n")
+            f.flush()
+            new_records.append(rec)
+            pbar.update(1)
+
+    # The engine runs in its own process; this loop only collects finished
+    # answers (the same loop as vLLM's own _run_engine) and hands each to a
+    # grading thread, so grading never pauses generation.
+    with ThreadPoolExecutor(max_workers=max(1, args.grade_workers)) as pool:
+        futures = []
+        while llm.llm_engine.has_unfinished_requests():
+            for o in llm.llm_engine.step():
+                if o.finished:
+                    if o.request_id not in which:  # never guess which answer this is
+                        raise RuntimeError(f"unknown request id {o.request_id!r}")
+                    rnd, tid = which[o.request_id]
+                    futures.append(pool.submit(grade_and_save, rnd, tid, o))
+        gen_s = time.time() - t0
+        for fut in futures:
+            fut.result()  # re-raise any grading error
+    f.close()
+    pbar.close()
+    records += new_records
     for rnd in range(args.rounds):
-        # Own seed per answer so rounds are different samples, and reproducible.
-        # Markers that are special tokens (Gemma 4) are deleted by vLLM's default
-        # decode; keep them in the text so the split can find them.
-        params = [SamplingParams(max_tokens=args.max_new_tokens, seed=args.seed + 1000 * rnd + i,
-                                 skip_special_tokens=not fmt.special_markers, **sampling)
-                  for i in range(len(ids))]
-        t0 = time.time()
-        outputs = llm.chat(messages, params, chat_template_kwargs={"enable_thinking": True}, use_tqdm=True)
-        gen_s += time.time() - t0
-        rows = grade_round(rnd, ids, outputs, tasks, tok, grader, fmt, args.grade_workers)
-        for r in rows:  # which prompt format produced this answer
-            r["prompt_template_id"] = built[r["task_id"]][1]
-        with open(out / "answers.jsonl", "a") as f:
-            for r in rows:
-                f.write(json.dumps(r) + "\n")
-        records += rows
+        rows = [r for r in records if r["round"] == rnd]
         print(f"[length-study-vllm] round {rnd + 1}/{args.rounds}: "
               f"{sum(r['passed'] for r in rows)}/{len(rows)} passed, "
-              f"{sum(r['hit_token_cap'] for r in rows)} cut off, "
-              f"{(time.time() - t0) / 60:.1f} min", flush=True)
+              f"{sum(r['hit_token_cap'] for r in rows)} cut off", flush=True)
+    print(f"[length-study-vllm] this session: {len(new_records)} answers in {gen_s / 60:.1f} min",
+          flush=True)
+    if len(records) != len(ids) * args.rounds:
+        sys.exit(f"incomplete: {len(records)} of {len(ids) * args.rounds} answers saved")
 
-    write_summary(records, gen_s, args, out)
+    # Speed is measured on this session's answers only (a resumed eval does not
+    # know how long the earlier session spent generating).
+    write_summary(records, gen_s, args, out, speed_records=new_records)
 
 
 def grade_round(rnd, ids, outputs, tasks, tok, grader, fmt: ThinkingFormat = QWEN,
@@ -355,8 +462,12 @@ def _grade_one(rnd, tid, o, tasks, tok, grader, fmt: ThinkingFormat) -> dict:
     return rec
 
 
-def write_summary(records: list[dict], gen_s: float, args, out: Path) -> None:
-    """Pass rate, cut-offs (and how many of them loop), lengths, cap curve, speed."""
+def write_summary(records: list[dict], gen_s: float, args, out: Path,
+                  speed_records: list[dict] | None = None) -> None:
+    """Pass rate, cut-offs (and how many of them loop), lengths, cap curve, speed.
+
+    speed_records: the answers generated in `gen_s` (default: all records)."""
+    speed_records = records if speed_records is None else speed_records
     lengths = sorted(r["completion_tokens"] for r in records if not r["hit_token_cap"])
     pct = lambda q: lengths[min(len(lengths) - 1, int(q * len(lengths)))] if lengths else None  # noqa: E731
     cut = [r for r in records if r["hit_token_cap"]]
@@ -368,7 +479,7 @@ def write_summary(records: list[dict], gen_s: float, args, out: Path) -> None:
         "finished_length_p50_p90_p99": [pct(0.5), pct(0.9), pct(0.99)],
         "curve": curve(records, args.max_new_tokens),
         "generation_minutes": gen_s / 60,
-        "tokens_per_s": sum(r["completion_tokens"] for r in records) / gen_s,
+        "tokens_per_s": sum(r["completion_tokens"] for r in speed_records) / max(gen_s, 1e-9),
     }
     (out / "summary.json").write_text(json.dumps(summary, indent=2))
     print(json.dumps(summary, indent=2))

@@ -12,6 +12,7 @@
 #   scripts/run_minicpm_test_eval.sh                       # untrained baseline
 #   scripts/run_minicpm_test_eval.sh <run>/final_adapter   # trained model
 #   LIMIT=5 scripts/run_minicpm_test_eval.sh               # quick check, first 5 tasks
+#   RESUME_DIR=<eval folder> scripts/run_minicpm_test_eval.sh  # continue an interrupted eval
 set -euo pipefail
 
 ADAPTER="${1:-}"
@@ -24,6 +25,9 @@ else
     TAG="$TAG-base"
 fi
 [ -n "${LIMIT:-}" ] && EXTRA+=(--limit "$LIMIT") && TAG="$TAG-limit$LIMIT"
+# Continue an interrupted eval in its own folder (answers already saved are kept):
+#   RESUME_DIR=runs/eval/<eval folder> scripts/run_minicpm_test_eval.sh [adapter]
+[ -n "${RESUME_DIR:-}" ] && EXTRA+=(--resume-dir "$RESUME_DIR")
 
 .venv/bin/python scripts/thinking_length_study_vllm.py \
     --model openbmb/MiniCPM5-2B-Midtrain \

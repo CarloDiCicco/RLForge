@@ -11,7 +11,9 @@
 #     solved, 25 never solved; 38% function (groups:
 #     data/splits/minicpm_run_val_groups.json). Revised 2026-12-16 after a first
 #     launch: 150 x 4 with a cut-answer group took ~5 h per probe. Cut-offs are
-#     tracked on the training answers (64 per step) instead.
+#     tracked on the training answers (64 per step) instead. Then (same day, user)
+#     no validation task may have had a cut answer in the sweep (never-solved
+#     included): ~1.0M tokens per probe.
 #   - length: 125 steps = one pass over the 1,000 tasks (~3.6 days + ~10-12 h probes).
 #   - saving: LoRA snapshot every 5 steps (learning curve / weight analysis) and
 #     a full checkpoint (adapter + optimizer + scheduler + RNG state, ~585 MB)
