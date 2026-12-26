@@ -39,6 +39,11 @@ lora:
   lora_dropout: 0.0
   # Llama names: model.layers.<i>.self_attn.{q,k,v,o}_proj, model.layers.<i>.mlp.{gate,up,down}_proj
   target_modules: 'model\.layers\.\d+\.(self_attn\.(q|k|v|o)_proj|mlp\.(gate|up|down)_proj)'
+  # Start from run 1's exact LoRA start (not saved by run 1; recovered bit for
+  # bit from its step-5 snapshot by scripts/recover_run_init.py and checked with
+  # the real PEFT code by scripts/check_recovered_init.py, 2026-12-25).
+  # adapter_model.safetensors sha256 9f956915e24927dcadc13bcf38aca03243f9a5396c13e90dde364787055fe8f7
+  init_adapter: runs/train/20261216T105227Z-grpo-vanilla-minicpm5/recovered_start
 
 grpo:
   # sampling: MiniCPM5 model card (top_k 0 = no top-k filter)
@@ -98,6 +103,7 @@ sandbox_config:
 validation:
   split: data/splits/minicpm_run_val.json
   every_steps: 20
+  at_start: false               # step 0 = run 1's (same untrained model, tasks, sampling, seed): 0.555
   samples_per_task: 2
   temperature: 1.0              # MiniCPM sampling, as in training
   top_p: 0.95
