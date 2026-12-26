@@ -51,6 +51,10 @@ class LoraConfigBlock(BaseModel):
             "gate_proj", "up_proj", "down_proj",
         ]
     )
+    # Folder of a saved adapter whose lora_A / lora_B values the run STARTS from,
+    # instead of fresh random ones (train/lora_init.py). For an ablation that must
+    # share its baseline's exact start. None = fresh start drawn with `seed`.
+    init_adapter: str | None = None
 
 
 class RewardConfigBlock(BaseModel):

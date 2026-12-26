@@ -563,6 +563,13 @@ def _train(cfg, run_dir: Path, resume_from: str | None = None, resume_step: int 
             print("[train_grpo] trailing padding trimmed before each forward pass "
                   "(logged as padding/trimmed_frac)")
 
+    # Seed the LoRA start. PEFT draws lora_A while the trainer is being built,
+    # BEFORE TRL/HF call set_seed(seed), and torch 2.13 begins every process with
+    # a random seed, so without this line the start differed at every launch
+    # (found 2026-12-25: MiniCPM runs 1 and 2 had unrelated starts). Harmless for
+    # everything after: HF and TRL reseed all generators with `seed` right after
+    # the LoRA is created.
+    torch.manual_seed(cfg.seed)
     trainer = trainer_cls(
         **trainer_kwargs,
         model=model_source,
@@ -615,6 +622,25 @@ def _train(cfg, run_dir: Path, resume_from: str | None = None, resume_step: int 
     check_lora_coverage(coverage)
     print(f"[train_grpo] reference model loaded: {trainer.ref_model is not None} "
           f"(beta={cfg.grpo.beta})")
+
+    if resume_from is None:
+        # Optionally replace the fresh LoRA start with a saved one (an ablation
+        # then starts exactly where its baseline started); stops unless the copy
+        # is bit-identical. Done before the optimizer exists (it is built inside
+        # trainer.train()), on the same parameter objects.
+        if cfg.lora.init_adapter is not None:
+            from rlforge.train.lora_init import load_lora_start
+            n = load_lora_start(trainer.model, cfg.lora.init_adapter)
+            print(f"[train_grpo] LoRA start loaded from {cfg.lora.init_adapter}: "
+                  f"{n} tensors, bit-identical")
+        # Always keep the exact start, so a run's initial weights are never lost
+        # again (snapshots/step-0000, same format as the other snapshots).
+        start = run_dir / "snapshots" / "step-0000"
+        trainer.model.save_pretrained(str(start))
+        (start / "snapshot_meta.json").write_text(
+            json.dumps({"step": 0, "max_steps": cfg.grpo.max_steps,
+                        "init_adapter": cfg.lora.init_adapter}, indent=1) + "\n")
+        print(f"[train_grpo] LoRA start saved to {start}")
 
     if resume_from is not None:
         # Continue a crashed run from one of its checkpoints, in the same folder;
