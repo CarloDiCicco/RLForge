@@ -151,6 +151,15 @@ class GRPOBlock(BaseModel):
     vllm_importance_sampling_mode: Literal[
         "sequence_mask", "sequence_truncate", "token_mask", "token_truncate"
     ] = Field(default="sequence_mask")
+    # Train on the same top-p set of tokens vLLM sampled from, instead of the whole
+    # vocabulary (TRL 1.13.0's behaviour, every run before MiniCPM run 3); see
+    # train/chunked_logps.py. Sampling itself does not change.
+    renormalize_top_p: bool = Field(default=False)
+    # Copy LoRA-merged weights to vLLM without touching the base weights (TRL 1.13.0
+    # merges and unmerges in place, which leaves bf16 rounding errors in the base at
+    # every step; TRL issue #7423); see train/exact_sync.py. False = TRL's behaviour,
+    # every run up to MiniCPM run 2.
+    exact_lora_sync: bool = Field(default=False)
     # Fused, chunked loss (Liger): never builds the full logits tensor
     # (248k vocabulary x answer length), the main memory cost of long answers.
     use_liger_kernel: bool = Field(default=False)
@@ -431,6 +440,22 @@ class GRPOExperimentConfig(BaseModel):
                 "grpo.trim_trailing_padding requires grpo.logits_chunk_size > 0 "
                 "(implemented in train/chunked_logps.py)"
             )
+        # Only pure top-p sampling is implemented; anything else would train on a
+        # different set of tokens than the one sampled from, without an error.
+        if g.renormalize_top_p:
+            wrong = [name for name, bad in (
+                ("top_p must be < 1", g.top_p >= 1.0),
+                ("top_k must be 0", g.top_k != 0),
+                ("min_p must be 0", g.min_p != 0.0),
+                ("presence_penalty must be 0", g.presence_penalty != 0.0),
+                ("use_vllm must be true", not g.use_vllm),
+                ("use_liger_kernel must be false", g.use_liger_kernel),
+                ("logits_chunk_size must be > 0", g.logits_chunk_size == 0),
+            ) if bad]
+            if wrong:
+                raise ValueError("grpo.renormalize_top_p: " + "; ".join(wrong))
+        if g.exact_lora_sync and not g.use_vllm:
+            raise ValueError("grpo.exact_lora_sync requires grpo.use_vllm")
         if g.presence_penalty > 0.0 and not g.use_vllm:
             raise ValueError(
                 "grpo.presence_penalty > 0 requires grpo.use_vllm: HF generate() has no "

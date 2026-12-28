@@ -557,11 +557,16 @@ def _train(cfg, run_dir: Path, resume_from: str | None = None, resume_step: int 
         from rlforge.train.chunked_logps import ChunkedLogpsGRPOTrainer
         trainer_cls = ChunkedLogpsGRPOTrainer
         trainer_kwargs = {"logits_chunk_size": cfg.grpo.logits_chunk_size,
-                          "trim_trailing_padding": cfg.grpo.trim_trailing_padding}
+                          "trim_trailing_padding": cfg.grpo.trim_trailing_padding,
+                          "renormalize_top_p": (cfg.grpo.top_p if cfg.grpo.renormalize_top_p
+                                                else None)}
         print(f"[train_grpo] log-probs computed {cfg.grpo.logits_chunk_size} positions at a time")
         if cfg.grpo.trim_trailing_padding:
             print("[train_grpo] trailing padding trimmed before each forward pass "
                   "(logged as padding/trimmed_frac)")
+        if cfg.grpo.renormalize_top_p:
+            print(f"[train_grpo] log-probs normalized over the top-p {cfg.grpo.top_p} set "
+                  "(logged as top_p/written_token_outside_frac)")
 
     # Seed the LoRA start. PEFT draws lora_A while the trainer is being built,
     # BEFORE TRL/HF call set_seed(seed), and torch 2.13 begins every process with
@@ -588,6 +593,10 @@ def _train(cfg, run_dir: Path, resume_from: str | None = None, resume_step: int 
         + ([probe] if probe is not None else [])
         + ([snapshots] if snapshots is not None else []),
     )
+    if cfg.grpo.exact_lora_sync:
+        from rlforge.train.exact_sync import use_exact_lora_sync
+        use_exact_lora_sync(trainer.vllm_generation)
+        print("[train_grpo] weight copy to vLLM leaves the base weights untouched (exact_lora_sync)")
     if probe is not None:
         probe.trainer = trainer  # for its TensorBoard writer
 

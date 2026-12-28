@@ -58,6 +58,18 @@ Both passes go through `_get_last_hidden_state` (the no-grad pass via the
 slicing below, the training pass via TRL's Liger loss), so one override
 covers both. This is the per-answer form of "remove padding" used by RL
 frameworks such as verl (`use_remove_padding`), without packing.
+
+Top-p renormalization (optional, `renormalize_top_p`)
+─────────────────────────────────────────────────────
+vLLM samples from the smallest set of most likely tokens holding `top_p` of the
+probability, rescaled to sum to 1. TRL 1.13.0 computes log-probs over the WHOLE
+vocabulary, so the policy it trains is not the policy that wrote the answers. With
+the option on, the kept set is recomputed here from the trainer's own logits with
+the same rule, and the log-prob of the written token is normalized over that set
+(plus the written token, if rounding put it just outside). This is the "support
+renormalization" of arXiv 2610.34044, Appendix C. It covers both passes, so the
+loss and TRL's vLLM importance ratio use the same definition. The logged entropy
+stays the full-vocabulary one, comparable with runs made without the option.
 """
 
 from __future__ import annotations
@@ -83,15 +95,67 @@ def trailing_padding(attention_mask: torch.Tensor, logits_to_keep: int) -> int:
     return max(0, min(n, logits_to_keep - 1))
 
 
+@torch.no_grad()
+def top_p_support(logits: torch.Tensor, ids: torch.Tensor, top_p: float,
+                  rows: int = 256, real: torch.Tensor | None = None,
+                  ) -> tuple[torch.Tensor, torch.Tensor]:
+    """Tokens top-p sampling could have drawn, at every position.
+
+    logits: (..., V) after temperature; ids: (...) the written tokens.
+    Returns (keep, outside): keep (..., V) is True for the smallest set of most
+    likely tokens whose probability sums to at least top_p (vLLM's rule), always
+    including the written token; outside (...) is True where the written token was
+    less likely than every token of that set and had to be added.
+    Ties (common: the logits are bf16) are resolved in favour of the written token,
+    without changing the size of the set.
+
+    real (...) is True for written tokens, False for padding. A block of `rows`
+    positions that is all padding is skipped (keeps the whole vocabulary): its values
+    are masked out of the loss and of every metric. Blocks with a written token run
+    exactly as without `real`, so the results on written tokens are the same bits.
+    Without this, sorting padding took most of the time: TRL pads every answer to the
+    longest of the step (first launch of run 3, 2026-12-27).
+    """
+    vocab = logits.size(-1)
+    flat, flat_ids = logits.reshape(-1, vocab), ids.reshape(-1)
+    keep = torch.zeros_like(flat, dtype=torch.bool)
+    outside = torch.zeros_like(flat_ids, dtype=torch.bool)
+    flat_real = None if real is None else real.reshape(-1)
+    for s in range(0, flat.size(0), rows):  # sorting needs ~3x the slice's memory
+        if flat_real is not None and not flat_real[s:s + rows].any():
+            keep[s:s + rows] = True
+            continue
+        values, order = flat[s:s + rows].float().sort(dim=-1, descending=True)
+        probs = values.softmax(dim=-1)
+        # Keep a token while the mass BEFORE it is still below top_p.
+        kept = (probs.cumsum(dim=-1) - probs) < top_p
+        kept[:, 0] = True
+        k = keep[s:s + rows].scatter_(1, order, kept)
+        y = flat_ids[s:s + rows, None]
+        last = kept.sum(dim=-1, keepdim=True) - 1
+        lowest, y_value = values.gather(1, last), flat[s:s + rows].float().gather(1, y)
+        missing = ~k.gather(1, y)
+        tied = missing & (y_value == lowest)
+        last_token = order.gather(1, last)
+        k.scatter_(1, last_token, k.gather(1, last_token) & ~tied)
+        k.scatter_(1, y, True)
+        outside[s:s + rows] = (missing & ~tied).squeeze(1)
+    return keep.view_as(logits), outside.view_as(ids)
+
+
 class ChunkedLogpsGRPOTrainer(GRPOTrainer):
     """GRPOTrainer with sliced log-prob computation (see module docstring)."""
 
     def __init__(self, *args, logits_chunk_size: int = 2048,
-                 trim_trailing_padding: bool = False, **kwargs) -> None:
+                 trim_trailing_padding: bool = False,
+                 renormalize_top_p: float | None = None, **kwargs) -> None:
         if logits_chunk_size < 1:
             raise ValueError(f"logits_chunk_size must be >= 1, got {logits_chunk_size}")
         self.logits_chunk_size = logits_chunk_size
+        if renormalize_top_p is not None and not 0.0 < renormalize_top_p < 1.0:
+            raise ValueError(f"renormalize_top_p must be in (0, 1), got {renormalize_top_p}")
         self.trim_trailing_padding = trim_trailing_padding
+        self.renormalize_top_p = renormalize_top_p
         super().__init__(*args, **kwargs)
 
     def _get_last_hidden_state(self, unwrapped_model, input_ids, attention_mask,
@@ -141,6 +205,10 @@ class ChunkedLogpsGRPOTrainer(GRPOTrainer):
             or compute_aux_loss
             or (compute_entropy and getattr(self, "_entropy_bonus_enabled", False))
         )
+        top_p = getattr(self, "renormalize_top_p", None)
+        if needs_original and top_p is not None:
+            # TRL's own path would silently go back to the whole vocabulary.
+            raise ValueError("renormalize_top_p is only implemented in the sliced text path")
         if needs_original:
             return super()._get_per_token_logps_and_entropies(
                 model, input_ids, attention_mask, logits_to_keep, batch_size=batch_size,
@@ -168,11 +236,19 @@ class ChunkedLogpsGRPOTrainer(GRPOTrainer):
                 logits = torch.tanh(logits / softcap) * softcap
             return logits / temperature
         batch_size = batch_size or input_ids.size(0)
-        all_logps, all_entropies = [], []
+        all_logps, all_entropies, all_outside = [], [], []
 
-        def slice_logps(h: torch.Tensor, ids: torch.Tensor) -> torch.Tensor:
+        def slice_logps(h: torch.Tensor, ids: torch.Tensor,
+                        real: torch.Tensor) -> torch.Tensor:
             # Same three operations as TRL, on `chunk` positions only.
-            return selective_log_softmax(head_logits(h), ids)
+            logits = head_logits(h)
+            if top_p is not None:
+                # The set is a constant for the gradient; dropped tokens get none.
+                keep, outside = top_p_support(logits, ids, top_p, real=real)
+                if not torch.is_grad_enabled():
+                    outside_parts.append(outside)
+                logits = logits.masked_fill(~keep, float("-inf"))
+            return selective_log_softmax(logits, ids)
 
         for start in range(0, input_ids.size(0), batch_size):
             end = min(start + batch_size, input_ids.size(0))
@@ -182,19 +258,23 @@ class ChunkedLogpsGRPOTrainer(GRPOTrainer):
                 model, ids_b, attention_mask[start:end], logits_to_keep
             )
             completion_ids = ids_b[:, -logits_to_keep:]
-            logps_parts, ent_parts = [], []
+            completion_mask = attention_mask[start:end, -logits_to_keep:].bool()
+            logps_parts, ent_parts, outside_parts = [], [], []
             for c in range(0, logits_to_keep, self.logits_chunk_size):
                 h = hidden[:, c:c + self.logits_chunk_size]
                 ids = completion_ids[:, c:c + self.logits_chunk_size]
+                real = completion_mask[:, c:c + self.logits_chunk_size]
                 if torch.is_grad_enabled():
                     # Recompute this slice's logits in backward instead of keeping them.
-                    logps_parts.append(checkpoint(slice_logps, h, ids, use_reentrant=False))
+                    logps_parts.append(checkpoint(slice_logps, h, ids, real, use_reentrant=False))
                 else:
-                    logps_parts.append(slice_logps(h, ids))
+                    logps_parts.append(slice_logps(h, ids, real))
                 if compute_entropy:
                     with torch.no_grad():  # logging / masking only (bonus case handled above)
                         ent_parts.append(entropy_from_logits(head_logits(h)))
             all_logps.append(torch.cat(logps_parts, dim=1))
+            if outside_parts:
+                all_outside.append(torch.cat(outside_parts, dim=1))
             if compute_entropy:
                 all_entropies.append(torch.cat(ent_parts, dim=1))
 
@@ -206,5 +286,9 @@ class ChunkedLogpsGRPOTrainer(GRPOTrainer):
             metrics = getattr(self, "_metrics", None)
             if metrics is not None and mask.any():
                 metrics["train"]["entropy"].append(entropies[mask].float().mean().item())
+                if all_outside:
+                    # Expected ~0 (rounding only). Large = our set is not vLLM's set.
+                    metrics["train"]["top_p/written_token_outside_frac"].append(
+                        torch.cat(all_outside, dim=0)[mask].float().mean().item())
             entropies = None  # the caller did not ask for them
         return logps, entropies, None
