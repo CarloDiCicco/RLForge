@@ -1,0 +1,114 @@
+# MiniCPM run 4: run 1 (configs/grpo-vanilla-minicpm5.yaml) plus the top-p fix.
+# Prepared 2027-01-01. NOT started.
+#
+# THE ONE CHANGE vs run 1: renormalize_top_p false -> true.
+#   run 1: per-answer loss, no fix       run 4: per-answer loss, with the fix
+#   run 2: per-token loss, no fix        run 3: per-token loss, with the fix
+# So run 4 also differs from run 3 in one setting only: loss_type dr_grpo -> grpo.
+#
+# Question: with the sampler fix on, does the loss decide whether training stays healthy?
+#
+# Same bookkeeping as runs 2 and 3, to repeat run 1 exactly:
+#   init_adapter   run 1's own random LoRA start, recovered (run 1 created it itself)
+#   max_steps      100, where run 1 was stopped (its config said 125; the learning rate
+#                  is constant after warm-up, so this does not change any step)
+#   at_start       false, step 0 validation is run 1's
+#
+# Known limit, same as runs 1-3: TRL 1.13.0 merges and unmerges the LoRA in bf16 at
+# every weight sync, which leaves rounding errors in the base weights during training.
+#
+# Usage (repo root, inside tmux, GPU free):
+#   .venv/bin/python scripts/train_grpo.py configs/grpo-vanilla-topp-fix-minicpm5.yaml
+
+experiment_id: grpo-vanilla-topp-fix-minicpm5
+seed: 0
+model_id: openbmb/MiniCPM5-2B-Midtrain
+model_revision: cceb0a157ba55ad5feb380dab1ce1909a76abf68
+enable_thinking: true
+
+tasks_file: data/gemma_pool.jsonl
+train_split: data/splits/minicpm_run_train.json     # ORDERED: 8 consecutive tasks per step
+eval_split: data/splits/run3_test.json              # provenance only, never read
+prompt_templates: [stdio_instruct_v1, generic_instruct_v1]
+
+out_dir: runs/train
+
+lora:
+  r: 32
+  lora_alpha: 64
+  lora_dropout: 0.0
+  # Llama names: model.layers.<i>.self_attn.{q,k,v,o}_proj, model.layers.<i>.mlp.{gate,up,down}_proj
+  target_modules: 'model\.layers\.\d+\.(self_attn\.(q|k|v|o)_proj|mlp\.(gate|up|down)_proj)'
+  # Start from run 1's exact LoRA start (not saved by run 1; recovered bit for
+  # bit from its step-5 snapshot by scripts/recover_run_init.py and checked with
+  # the real PEFT code by scripts/check_recovered_init.py, 2026-12-25).
+  # adapter_model.safetensors sha256 9f956915e24927dcadc13bcf38aca03243f9a5396c13e90dde364787055fe8f7
+  init_adapter: runs/train/20261216T105227Z-grpo-vanilla-minicpm5/recovered_start
+
+grpo:
+  # sampling: MiniCPM5 model card (top_k 0 = no top-k filter)
+  temperature: 1.0
+  top_p: 0.95
+  top_k: 0
+  min_p: 0.0
+  presence_penalty: 0.0
+  max_completion_length: 32768
+  num_generations: 8
+  # objective: GRPO, per-answer loss, no KL
+  beta: 0.0
+  loss_type: grpo               # as run 1
+  scale_rewards: group
+  mask_truncated_completions: false
+  # optimization
+  learning_rate: 2.0e-5
+  lr_scheduler_type: constant_with_warmup
+  warmup_steps: 3
+  tasks_per_update: 8
+  per_device_train_batch_size: 1
+  generation_batch_size: 64     # 8 tasks x 8 answers = one step
+  gradient_checkpointing: true
+  max_memory_fraction: 0.85
+  # generation engine
+  use_vllm: true
+  vllm_gpu_memory_utilization: 0.55
+  vllm_enable_sleep_mode: true
+  vllm_importance_sampling_correction: true
+  vllm_importance_sampling_mode: token_truncate
+  renormalize_top_p: true       # THE ONE CHANGE vs run 1: train on the same top-p set vLLM samples from
+  use_liger_kernel: false       # same log-prob path as the Gemma run (sliced, below)
+  logits_chunk_size: 2048
+  trim_trailing_padding: true
+  max_steps: 100                # run 1 was stopped at step 100 (first 800 tasks)
+  shuffle_dataset: false        # feed the split in its committed order
+  logging_steps: 1
+  save_steps: 5                 # full checkpoints (incl. optimizer state), for resuming
+  snapshot_every_steps: 5       # LoRA-only, for the learning curve / weight analysis
+
+reward:
+  correctness_weight: 1.0
+  length_weight: 0.0
+  overlong_buffer: 0
+  max_workers: 8
+
+grader_version: g3     # refuses to start on another grader (verify/runner.py)
+
+# The standard grader, as the Gemma run and the test eval.
+sandbox_config:
+  backend: bwrap
+  time_limit: lcb
+  timeout_s: 6.0
+  cpu_s: 3600
+  mem_mb: 8192
+  fast_cores_only: true
+
+validation:
+  split: data/splits/minicpm_run_val.json
+  every_steps: 20
+  at_start: false               # step 0 = run 1's (same untrained model, tasks, sampling, seed): 0.555
+  samples_per_task: 2
+  temperature: 1.0              # MiniCPM sampling, as in training
+  top_p: 0.95
+  top_k: 0
+  presence_penalty: 0.0
+  min_p: 0.0
+  seed: 1234
